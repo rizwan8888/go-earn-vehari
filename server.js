@@ -1,0 +1,2586 @@
+// Go Earn Vehari — standalone server (Phase 3: payments + push + sweep)
+//
+// One Express server: serves the static frontend from public/ and API
+// endpoints under /api/. The browser talks to Firebase Auth + Firestore
+// directly (no relay needed outside Muse). firebase-admin is used ONLY
+// for work a member cannot do under Firestore Rules: recording a sign-up
+// referral and the Phase 2 settlement endpoints (poster settle, upgrade
+// bonus settle, staff review), which move money between members.
+//
+// Settlement pattern (all endpoints below): service account from env only
+// (missing/invalid -> clear 503, rest of the app still runs) -> verify the
+// caller's Firebase ID token -> re-read live Firestore documents with the
+// admin SDK -> move money inside a Firestore transaction. Client-sent
+// amounts/status are never trusted, and every settlement is idempotent:
+// a record that is no longer pending is never paid twice.
+//
+// Phase 3 (below the Phase 2 settlements): Binance Pay / Easypaisa auto
+// deposit (server creates the order, server queries the gateway before
+// crediting — client claims are never trusted), USDT on-chain deposit
+// verify (BEP20/TRC20) + hot-wallet auto withdraw, FCM push alongside the
+// in-app notifications, and the auto-approve sweep (settings
+// autoApproveHours for manual deposits + admin-task submissions, poster
+// autoApproveDays for poster tasks) settling through the same internal
+// transaction functions as the manual endpoints. PayPal is not included.
+// Secrets come from env vars only (see .env.example). Never in code.
+
+const path = require("path");
+const crypto = require("crypto");
+const express = require("express");
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+app.disable("x-powered-by");
+app.use(express.json({ limit: "64kb" }));
+// Malformed JSON body -> 400 JSON (never Express's default HTML error page).
+app.use((err, req, res, next) => {
+  if (err && (err.type === "entity.parse.failed" || err instanceof SyntaxError)) {
+    return res.status(400).json({ ok: false, error: "Malformed request body." });
+  }
+  return next(err);
+});
+
+// ---------------------------------------------------------------------------
+// firebase-admin (lazy, optional in Phase 1)
+// ---------------------------------------------------------------------------
+let adminApp = null;
+let adminInitError = null;
+
+function getAdmin() {
+  if (adminApp) return adminApp;
+  if (adminInitError) return null;
+  const raw = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+  if (!raw) {
+    adminInitError = "FIREBASE_SERVICE_ACCOUNT_JSON is not set on the server";
+    return null;
+  }
+  try {
+    const admin = require("firebase-admin");
+    const serviceAccount = JSON.parse(raw);
+    adminApp = admin.initializeApp({
+      credential: admin.credential.cert(serviceAccount),
+    });
+    return adminApp;
+  } catch (err) {
+    adminInitError = "FIREBASE_SERVICE_ACCOUNT_JSON is set but invalid: " + err.message;
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// API
+// ---------------------------------------------------------------------------
+app.get("/api/health", (req, res) => {
+  res.json({
+    ok: true,
+    app: "go-earn-vehari-standalone",
+    phase: 3,
+    serviceAccountConfigured: Boolean(getAdmin()),
+  });
+});
+
+// GET /api/config (no auth): which Phase 3 money features are configured.
+// Booleans only — secret values are never returned.
+app.get("/api/config", async (req, res) => {
+  let usdtAutoWithdrawConfigured = false;
+  if (process.env.USDT_HOT_WALLET_PRIVATE_KEY && getAdmin()) {
+    try {
+      const admin = require("firebase-admin");
+      const settings = await readSettings(admin.firestore());
+      usdtAutoWithdrawConfigured = isNonEmptyString(settings.usdtHotWalletAddress);
+    } catch (err) {
+      console.error("config: could not read settings:", err.message);
+    }
+  }
+  res.json({
+    ok: true,
+    phase: 3,
+    binancePayConfigured: binancePayConfigured(),
+    easypaisaConfigured: easypaisaConfigured(),
+    binancePayTestMode: envBool("BINANCE_PAY_TEST_MODE"),
+    easypaisaTestMode: envBool("EASYPAISA_TEST_MODE"),
+    usdtAutoWithdrawConfigured,
+    serviceAccountConfigured: Boolean(getAdmin()),
+  });
+});
+
+// POST /api/record-referral
+// Body: { referralCode: string }
+// Header: Authorization: Bearer <Firebase ID token of the new member>
+// Resolves the code to the referrer and creates the pending sign-up
+// referral record (the $1 bonus is paid later, when the referred member
+// upgrades — that settlement endpoint is Phase 2). Idempotent: a second
+// call for the same member returns the existing record state.
+app.post("/api/record-referral", async (req, res) => {
+  const adminAppInstance = getAdmin();
+  if (!adminAppInstance) {
+    return res.status(503).json({
+      ok: false,
+      error:
+        "Referral recording is not configured on the server yet (" +
+        adminInitError +
+        "). Set FIREBASE_SERVICE_ACCOUNT_JSON in the server .env.",
+    });
+  }
+
+  const authHeader = req.get("authorization") || "";
+  const idToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : "";
+  const referralCode = String((req.body && req.body.referralCode) || "").trim();
+  if (!idToken) return res.status(401).json({ ok: false, error: "Missing sign-in token." });
+  if (!referralCode) return res.status(400).json({ ok: false, error: "Missing referralCode." });
+
+  const admin = require("firebase-admin");
+  const db = admin.firestore();
+
+  let uid;
+  try {
+    const decoded = await admin.auth().verifyIdToken(idToken);
+    uid = decoded.uid;
+  } catch (err) {
+    return res.status(401).json({ ok: false, error: "Invalid sign-in token." });
+  }
+
+  try {
+    // Resolve the referral code (a member cannot read other users docs
+    // under Firestore Rules, which is why this runs server-side).
+    const referrerSnap = await db
+      .collection("users")
+      .where("referralCode", "==", referralCode)
+      .limit(1)
+      .get();
+    if (referrerSnap.empty) {
+      return res.json({ ok: false, recorded: false, reason: "code-not-found" });
+    }
+    const referrerUid = referrerSnap.docs[0].id;
+    if (referrerUid === uid) {
+      return res.json({ ok: false, recorded: false, reason: "own-code" });
+    }
+
+    // Dedupe: one sign-up referral record per referred member.
+    const existing = await db
+      .collection("referrals")
+      .where("referredUid", "==", uid)
+      .limit(20)
+      .get();
+    const already = existing.docs.some((d) => {
+      const data = d.data();
+      return !data.kind || data.kind === "signup";
+    });
+    if (already) {
+      return res.json({ ok: true, recorded: false, reason: "already-recorded" });
+    }
+
+    const [memberDoc, settingsDoc] = await Promise.all([
+      db.collection("users").doc(uid).get(),
+      db.collection("settings").doc("app").get(),
+    ]);
+    const member = memberDoc.exists ? memberDoc.data() : {};
+    const settings = settingsDoc.exists ? settingsDoc.data() : {};
+    const bonus =
+      typeof settings.referralBonus === "number" ? settings.referralBonus : 1;
+
+    await db.collection("referrals").add({
+      referredUid: uid,
+      referrerUid,
+      referredName: member.name || "",
+      referredEmail: member.email || "",
+      reward: bonus,
+      status: "pending",
+      kind: "signup",
+      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
+
+    return res.json({ ok: true, recorded: true });
+  } catch (err) {
+    console.error("record-referral failed:", err);
+    return res.status(500).json({ ok: false, error: "Could not record the referral." });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Phase 2 settlement endpoints
+//
+// Shared behavior: missing service account -> 503 (checked first, same as
+// record-referral, so it stays testable); missing/invalid token -> 401;
+// malformed body -> 400; not found -> 404; forbidden -> 403; already
+// reviewed/settled -> 409 { reason: "already-reviewed" }.
+// ---------------------------------------------------------------------------
+
+class ApiError extends Error {
+  constructor(status, message, reason) {
+    super(message);
+    this.status = status;
+    this.reason = reason;
+  }
+}
+
+function sendApiError(res, err, logLabel) {
+  if (err instanceof ApiError) {
+    const body = { ok: false, error: err.message };
+    if (err.reason) body.reason = err.reason;
+    return res.status(err.status).json(body);
+  }
+  console.error(logLabel + " failed:", err);
+  return res.status(500).json({ ok: false, error: "Something went wrong. Please try again." });
+}
+
+// Round to cents; all money arithmetic goes through this.
+function round2(value) {
+  return Math.round((Number(value) + Number.EPSILON) * 100) / 100;
+}
+
+// Finite number from a Firestore field, else the fallback.
+function num(value, fallback) {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+function money(amount) {
+  return "$" + round2(amount).toFixed(2);
+}
+
+function isNonEmptyString(value) {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+// Service-account gate, checked before auth (record-referral pattern).
+// Returns { admin, db } or null after sending the 503.
+function requireAdmin(res, what) {
+  if (!getAdmin()) {
+    res.status(503).json({
+      ok: false,
+      error:
+        what +
+        " is not configured on the server yet (" +
+        adminInitError +
+        "). Set FIREBASE_SERVICE_ACCOUNT_JSON in the server .env.",
+    });
+    return null;
+  }
+  const admin = require("firebase-admin");
+  return { admin, db: admin.firestore() };
+}
+
+// Verify the caller's Firebase ID token. Returns uid, or null after 401.
+async function authenticate(req, res, admin) {
+  const authHeader = req.get("authorization") || "";
+  const idToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+  if (!idToken) {
+    res.status(401).json({ ok: false, error: "Missing sign-in token." });
+    return null;
+  }
+  try {
+    const decoded = await admin.auth().verifyIdToken(idToken);
+    return decoded.uid;
+  } catch (err) {
+    res.status(401).json({ ok: false, error: "Invalid sign-in token." });
+    return null;
+  }
+}
+
+function serverTimestamp(admin) {
+  return admin.firestore.FieldValue.serverTimestamp();
+}
+
+// Queue a notification document inside a transaction. When the handler
+// passes a pushQueue array, the same { uid, title, message } is collected
+// there and flushed as FCM push after the transaction commits (push is
+// best-effort and must never roll back money).
+function txNotify(tx, db, admin, uid, title, message, pushQueue) {
+  if (!uid) return;
+  tx.set(db.collection("notifications").doc(), {
+    uid,
+    title,
+    message,
+    read: false,
+    createdAt: serverTimestamp(admin),
+  });
+  if (Array.isArray(pushQueue)) pushQueue.push({ uid, title, message });
+}
+
+// Apply balance deltas (Map uid -> delta) in one update per user, so a
+// member who is e.g. both poster and referrer is credited exactly once
+// with the combined amount. userDataByUid must hold every uid's live doc.
+function txApplyBalanceDeltas(tx, db, admin, userDataByUid, deltas) {
+  for (const [uid, delta] of deltas) {
+    if (!delta) continue;
+    const data = userDataByUid.get(uid);
+    tx.update(db.collection("users").doc(uid), {
+      mainBalance: round2(num(data && data.mainBalance, 0) + delta),
+      updatedAt: serverTimestamp(admin),
+    });
+  }
+}
+
+function addDelta(deltas, uid, amount) {
+  if (!uid || !amount) return;
+  deltas.set(uid, round2((deltas.get(uid) || 0) + amount));
+}
+
+// Resolve a worker's referrer inside a transaction (reads only; call
+// before any writes). Signup referrals record first (kind "signup" or
+// missing, any status — it identifies the referrer even after the bonus
+// was credited); fallback: worker.referredBy code -> referralCode lookup.
+// Never the worker themself. Returns referrerUid or null.
+async function txResolveReferrerUid(tx, db, workerUid, workerData) {
+  const referralsSnap = await tx.get(
+    db.collection("referrals").where("referredUid", "==", workerUid).limit(20)
+  );
+  for (const doc of referralsSnap.docs) {
+    const data = doc.data();
+    if ((!data.kind || data.kind === "signup") && data.referrerUid && data.referrerUid !== workerUid) {
+      return data.referrerUid;
+    }
+  }
+  const code = workerData && typeof workerData.referredBy === "string" ? workerData.referredBy.trim() : "";
+  if (code) {
+    const byCode = await tx.get(
+      db.collection("users").where("referralCode", "==", code).limit(1)
+    );
+    if (!byCode.empty && byCode.docs[0].id !== workerUid) {
+      return byCode.docs[0].id;
+    }
+  }
+  return null;
+}
+
+// Read a users doc inside a transaction into the map. Returns its data,
+// or null when the document does not exist.
+async function txReadUser(tx, db, userDataByUid, uid) {
+  if (userDataByUid.has(uid)) return userDataByUid.get(uid);
+  const snap = await tx.get(db.collection("users").doc(uid));
+  const data = snap.exists ? snap.data() : null;
+  userDataByUid.set(uid, data);
+  return data;
+}
+
+// POST /api/poster-settle
+// Body: { submissionId, decision: "approve" | "reject" }
+// The poster approves/rejects a submission on their own task. Approval
+// pays the worker from the escrow held at posting, pays the 10% referral
+// commission from the held commission pool (to the referrer, or back to
+// the poster when the worker has no referrer), and finishes + refunds
+// leftover holds when the worker count is reached. Reject moves no money.
+// Internal transaction shared with the auto-approve sweep: actorUid is the
+// poster's uid for manual review, or "system" for poster auto-approve
+// (poster check skipped, poster also notified).
+async function posterSettleTx(tx, admin, db, { submissionId, decision, actorUid, pushQueue }) {
+  const submissionRef = db.collection("task_submissions").doc(submissionId);
+  const submissionSnap = await tx.get(submissionRef);
+  if (!submissionSnap.exists) throw new ApiError(404, "Submission not found.");
+  const submission = submissionSnap.data();
+
+  if (!submission.taskId) throw new ApiError(404, "Task not found.");
+  const taskRef = db.collection("tasks").doc(submission.taskId);
+  const taskSnap = await tx.get(taskRef);
+  if (!taskSnap.exists) throw new ApiError(404, "Task not found.");
+  const task = taskSnap.data();
+
+  if (actorUid !== "system" && task.postedBy !== actorUid) {
+    throw new ApiError(403, "Only the member who posted this task can review its submissions.");
+  }
+  if (submission.status !== "pending") {
+    throw new ApiError(409, "This submission has already been reviewed.", "already-reviewed");
+  }
+
+  const workerUid = submission.uid || "";
+  const taskTitle = task.title || submission.taskTitle || "your task";
+
+  if (decision === "reject") {
+    tx.update(submissionRef, {
+      status: "rejected",
+      reviewedAt: serverTimestamp(admin),
+      reviewedBy: actorUid,
+      updatedAt: serverTimestamp(admin),
+    });
+    txNotify(
+      tx, db, admin, workerUid,
+      "Task submission rejected",
+      'Your submission for "' + taskTitle + '" was rejected by the poster.'
+    , pushQueue);
+    return {
+      decision, submissionId,
+      workerReward: 0, commission: 0, commissionTo: null, taskClosed: false,
+    };
+  }
+
+  // Approve: gather every live doc before writing anything.
+  const reward = round2(num(task.reward, num(submission.reward, 0.1)));
+  const commission = round2(reward * 0.1);
+  const escrowHeld = num(task.escrowHeld, 0);
+  const commissionHold = num(task.commissionHold, 0);
+  const workerCount = Math.floor(num(task.workerCount, 0));
+  const approvedCount = Math.floor(num(task.approvedCount, 0)) + 1;
+  const taskClosed = workerCount > 0 && approvedCount >= workerCount;
+  // Defensive: the poster already paid the full hold at posting, so a
+  // short/missing escrow field (legacy tasks) never blocks approval —
+  // pools just floor at 0.
+  const escrowShort = escrowHeld < reward;
+  const newEscrowHeld = Math.max(0, round2(escrowHeld - reward));
+  const newCommissionHold = Math.max(0, round2(commissionHold - commission));
+  const refund = taskClosed ? round2(newEscrowHeld + newCommissionHold) : 0;
+
+  const userDataByUid = new Map();
+  const workerData = workerUid ? await txReadUser(tx, db, userDataByUid, workerUid) : null;
+  if (!workerData) throw new ApiError(404, "Worker account not found.");
+  const posterData = await txReadUser(tx, db, userDataByUid, task.postedBy);
+  if (!posterData) throw new ApiError(404, "Poster account not found.");
+
+  let referrerUid = await txResolveReferrerUid(tx, db, workerUid, workerData);
+  if (referrerUid) {
+    const referrerData = await txReadUser(tx, db, userDataByUid, referrerUid);
+    if (!referrerData) referrerUid = null; // stale record: commission returns to poster
+  }
+
+  const deltas = new Map();
+  addDelta(deltas, workerUid, reward);
+  let commissionTo = null;
+  if (commission > 0) {
+    if (referrerUid) {
+      addDelta(deltas, referrerUid, commission);
+      commissionTo = "referrer";
+    } else {
+      addDelta(deltas, task.postedBy, commission);
+      commissionTo = "poster";
+    }
+  }
+  addDelta(deltas, task.postedBy, refund);
+  txApplyBalanceDeltas(tx, db, admin, userDataByUid, deltas);
+
+  if (referrerUid && commission > 0) {
+    tx.set(db.collection("referrals").doc(), {
+      referredUid: workerUid,
+      referrerUid,
+      reward: commission,
+      status: "credited",
+      kind: "commission",
+      taskId: submission.taskId,
+      submissionId,
+      createdAt: serverTimestamp(admin),
+    });
+  }
+
+  const taskUpdate = {
+    escrowHeld: taskClosed ? 0 : newEscrowHeld,
+    commissionHold: taskClosed ? 0 : newCommissionHold,
+    approvedCount,
+    updatedAt: serverTimestamp(admin),
+  };
+  if (taskClosed) taskUpdate.status = "finished";
+  tx.update(taskRef, taskUpdate);
+
+  tx.update(submissionRef, {
+    status: "approved",
+    reviewedAt: serverTimestamp(admin),
+    reviewedBy: actorUid,
+    updatedAt: serverTimestamp(admin),
+  });
+
+  txNotify(
+    tx, db, admin, workerUid,
+    "Task approved",
+    'Your submission for "' + taskTitle + '" was approved. ' +
+      money(reward) + " added to your balance."
+  , pushQueue);
+  if (actorUid === "system") {
+    txNotify(
+      tx, db, admin, task.postedBy,
+      "Task auto-approved",
+      'A submission for "' + taskTitle + '" was automatically approved ' +
+        "after the auto-approve time. " + money(reward) +
+        " was paid to the worker from your held amount.",
+      pushQueue
+    );
+  }
+
+  return {
+    decision, submissionId,
+    workerReward: reward, commission, commissionTo, taskClosed,
+    escrowShort,
+  };
+}
+
+app.post("/api/poster-settle", async (req, res) => {
+  const ctx = requireAdmin(res, "Poster settlement");
+  if (!ctx) return;
+  const { admin, db } = ctx;
+
+  const uid = await authenticate(req, res, admin);
+  if (!uid) return;
+
+  const body = req.body || {};
+  const submissionId = isNonEmptyString(body.submissionId) ? body.submissionId.trim() : "";
+  const decision = body.decision;
+  if (!submissionId || (decision !== "approve" && decision !== "reject")) {
+    return res.status(400).json({
+      ok: false,
+      error: 'Expected { submissionId, decision: "approve" | "reject" }.',
+    });
+  }
+
+  try {
+    const pushQueue = [];
+    const result = await db.runTransaction((tx) =>
+      posterSettleTx(tx, admin, db, { submissionId, decision, actorUid: uid, pushQueue })
+    );
+    await flushPushQueue(admin, db, pushQueue);
+    if (result.escrowShort) {
+      console.warn(
+        "poster-settle: escrowHeld was below the reward for submission " +
+          submissionId + " (legacy/short hold) — worker paid, pool floored at 0."
+      );
+    }
+    delete result.escrowShort;
+    return res.json({ ok: true, ...result });
+  } catch (err) {
+    return sendApiError(res, err, "poster-settle");
+  }
+});
+
+// POST /api/upgrade-bonus-settle
+// Body: {} (ignored). The caller is the member who just upgraded; pays the
+// pending sign-up referral bonus to their referrer, exactly once. Repeat
+// calls (and calls before upgrading) are harmless no-ops.
+app.post("/api/upgrade-bonus-settle", async (req, res) => {
+  const ctx = requireAdmin(res, "Referral bonus settlement");
+  if (!ctx) return;
+  const { admin, db } = ctx;
+
+  const uid = await authenticate(req, res, admin);
+  if (!uid) return;
+
+  try {
+    const pushQueue = [];
+    const result = await db.runTransaction(async (tx) => {
+      const callerSnap = await tx.get(db.collection("users").doc(uid));
+      const caller = callerSnap.exists ? callerSnap.data() : null;
+      if (!caller || caller.upgradeStatus !== true) {
+        return { paid: false, reason: "not-upgraded" };
+      }
+
+      const referralsSnap = await tx.get(
+        db.collection("referrals").where("referredUid", "==", uid).limit(20)
+      );
+      const pendingDoc = referralsSnap.docs.find((doc) => {
+        const data = doc.data();
+        return data.status === "pending" && (!data.kind || data.kind === "signup");
+      });
+      if (!pendingDoc) return { paid: false, reason: "no-pending-referral" };
+
+      // Re-read the referral itself so a concurrent settle can't double-pay.
+      const referralRef = db.collection("referrals").doc(pendingDoc.id);
+      const referralSnap = await tx.get(referralRef);
+      const referral = referralSnap.exists ? referralSnap.data() : null;
+      if (!referral || referral.status !== "pending") {
+        return { paid: false, reason: "no-pending-referral" };
+      }
+      const referrerUid = referral.referrerUid;
+      if (!referrerUid || referrerUid === uid) {
+        return { paid: false, reason: "no-pending-referral" };
+      }
+
+      const [referrerSnap, settingsSnap] = await Promise.all([
+        tx.get(db.collection("users").doc(referrerUid)),
+        tx.get(db.collection("settings").doc("app")),
+      ]);
+      if (!referrerSnap.exists) throw new ApiError(404, "Referrer account not found.");
+      const referrer = referrerSnap.data();
+      const settings = settingsSnap.exists ? settingsSnap.data() : {};
+
+      let amount = num(referral.reward, NaN);
+      if (!Number.isFinite(amount) || amount <= 0) {
+        amount = num(settings.referralBonus, 1);
+      }
+      amount = round2(amount);
+
+      tx.update(referralRef, {
+        status: "credited",
+        creditedAt: serverTimestamp(admin),
+        updatedAt: serverTimestamp(admin),
+      });
+      tx.update(db.collection("users").doc(referrerUid), {
+        mainBalance: round2(num(referrer.mainBalance, 0) + amount),
+        updatedAt: serverTimestamp(admin),
+      });
+      txNotify(
+        tx, db, admin, referrerUid,
+        "Referral bonus",
+        "Your referred member upgraded. " + money(amount) +
+          " referral bonus added to your balance."
+      , pushQueue);
+
+      return { paid: true, amount };
+    });
+
+    await flushPushQueue(admin, db, pushQueue);
+    return res.json({ ok: true, ...result });
+  } catch (err) {
+    return sendApiError(res, err, "upgrade-bonus-settle");
+  }
+});
+
+// POST /api/staff-review
+// Body: { kind: "submission" | "deposit" | "withdrawal", id, decision }
+// Admin/employee review queues. Submissions here are admin-posted tasks
+// only (posters settle their own via /api/poster-settle); the referral
+// commission on admin tasks is funded from the admin's balance. Gateway
+// deposits are refused — Phase 3 verifies those with the gateway itself.
+// Internal transaction shared with the auto-approve sweep (actorUid
+// "system"); withdrawals are never swept.
+async function staffReviewTx(tx, admin, db, { kind, id, decision, actorUid, pushQueue }) {
+  // actorUid "system" = auto-approve sweep (no caller document; the
+  // sweep only ever approves manual deposits + admin-task submissions,
+  // and the gateway/poster guards below still apply).
+  let caller = null;
+  if (actorUid !== "system") {
+    const callerSnap = await tx.get(db.collection("users").doc(actorUid));
+    caller = callerSnap.exists ? callerSnap.data() : null;
+    if (!caller || (caller.isAdmin !== true && caller.isEmployee !== true)) {
+      throw new ApiError(403, "Only admin or employee accounts can review.");
+    }
+  }
+
+  const targetRef = db.collection(collections[kind]).doc(id);
+  const targetSnap = await tx.get(targetRef);
+  if (!targetSnap.exists) throw new ApiError(404, "Record not found.");
+  const target = targetSnap.data();
+
+  const reviewedFields = {
+    reviewedAt: serverTimestamp(admin),
+    reviewedBy: actorUid,
+    updatedAt: serverTimestamp(admin),
+  };
+
+  if (kind === "submission") {
+    if (!target.taskId) throw new ApiError(404, "Task not found.");
+    const taskRef = db.collection("tasks").doc(target.taskId);
+    const taskSnap = await tx.get(taskRef);
+    if (!taskSnap.exists) throw new ApiError(404, "Task not found.");
+    const task = taskSnap.data();
+
+    if (task.postedBy) {
+      throw new ApiError(403, "Poster tasks are reviewed by the poster, not staff.");
+    }
+    if (target.status !== "pending") {
+      throw new ApiError(409, "This submission has already been reviewed.", "already-reviewed");
+    }
+
+    const workerUid = target.uid || "";
+    const taskTitle = task.title || target.taskTitle || "your task";
+
+    if (decision === "reject") {
+      tx.update(targetRef, { status: "rejected", ...reviewedFields });
+      txNotify(
+        tx, db, admin, workerUid,
+        "Task submission rejected",
+        'Your submission for "' + taskTitle + '" was rejected.'
+      , pushQueue);
+      return;
+    }
+
+    const reward = round2(num(task.reward, num(target.reward, 0)));
+    const commission = round2(reward * 0.1);
+    const workerCount = Math.floor(num(task.workerCount, 0));
+    const approvedCount = Math.floor(num(task.approvedCount, 0)) + 1;
+    const taskClosed = workerCount > 0 && approvedCount >= workerCount;
+
+    const userDataByUid = new Map();
+    if (caller) userDataByUid.set(actorUid, caller);
+    const workerData = workerUid ? await txReadUser(tx, db, userDataByUid, workerUid) : null;
+    if (!workerData) throw new ApiError(404, "Worker account not found.");
+
+    let referrerUid = await txResolveReferrerUid(tx, db, workerUid, workerData);
+    if (referrerUid) {
+      const referrerData = await txReadUser(tx, db, userDataByUid, referrerUid);
+      if (!referrerData) referrerUid = null;
+    }
+
+    const deltas = new Map();
+    addDelta(deltas, workerUid, reward);
+
+    if (referrerUid && commission > 0) {
+      // Commission is funded by the admin: the caller when they are
+      // admin, otherwise the first admin account.
+      let adminUid = null;
+      if (caller && caller.isAdmin === true) {
+        adminUid = actorUid;
+      } else {
+        const adminSnap = await tx.get(
+          db.collection("users").where("isAdmin", "==", true).limit(1)
+        );
+        if (!adminSnap.empty) {
+          adminUid = adminSnap.docs[0].id;
+          userDataByUid.set(adminUid, adminSnap.docs[0].data());
+        }
+      }
+      const adminData = adminUid ? userDataByUid.get(adminUid) : null;
+      if (!adminData || num(adminData.mainBalance, 0) < commission) {
+        throw new ApiError(
+          400,
+          "Admin balance is not enough to pay the referral commission.",
+          "admin-balance"
+        );
+      }
+      addDelta(deltas, adminUid, -commission);
+      addDelta(deltas, referrerUid, commission);
+    }
+
+    txApplyBalanceDeltas(tx, db, admin, userDataByUid, deltas);
+
+    if (referrerUid && commission > 0) {
+      tx.set(db.collection("referrals").doc(), {
+        referredUid: workerUid,
+        referrerUid,
+        reward: commission,
+        status: "credited",
+        kind: "commission",
+        taskId: target.taskId,
+        submissionId: id,
+        createdAt: serverTimestamp(admin),
+      });
+    }
+
+    const taskUpdate = { approvedCount, updatedAt: serverTimestamp(admin) };
+    if (taskClosed) taskUpdate.status = "finished";
+    tx.update(taskRef, taskUpdate);
+    tx.update(targetRef, { status: "approved", ...reviewedFields });
+    txNotify(
+      tx, db, admin, workerUid,
+      "Task approved",
+      'Your submission for "' + taskTitle + '" was approved. ' +
+        money(reward) + " added to your balance."
+    , pushQueue);
+    return;
+  }
+
+  // deposit / withdrawal share the pending + member shape.
+  if (target.status !== "pending") {
+    throw new ApiError(409, "This request has already been reviewed.", "already-reviewed");
+  }
+  const memberUid = target.uid || "";
+  const amount = round2(num(target.amount, NaN));
+
+  if (kind === "deposit") {
+    const isGateway =
+      Boolean(target.gateway) ||
+      target.autoDeposit === true ||
+      target.source === "gateway";
+    if (isGateway) {
+      throw new ApiError(
+        400,
+        "Gateway deposits are verified automatically and cannot be reviewed manually.",
+        "gateway-deposit"
+      );
+    }
+    if (decision === "reject") {
+      tx.update(targetRef, { status: "rejected", ...reviewedFields });
+      txNotify(
+        tx, db, admin, memberUid,
+        "Deposit rejected",
+        "Your deposit request" +
+          (Number.isFinite(amount) ? " of " + money(amount) : "") +
+          " was rejected."
+      , pushQueue);
+      return;
+    }
+    if (!Number.isFinite(amount) || amount <= 0) {
+      throw new ApiError(400, "Deposit amount is invalid.", "invalid-amount");
+    }
+    const userDataByUid = new Map();
+    const memberData = memberUid ? await txReadUser(tx, db, userDataByUid, memberUid) : null;
+    if (!memberData) throw new ApiError(404, "Member account not found.");
+    const deltas = new Map();
+    addDelta(deltas, memberUid, amount);
+    txApplyBalanceDeltas(tx, db, admin, userDataByUid, deltas);
+    tx.update(targetRef, { status: "approved", ...reviewedFields });
+    txNotify(
+      tx, db, admin, memberUid,
+      "Deposit approved",
+      money(amount) + " deposit added to your balance."
+    , pushQueue);
+    return;
+  }
+
+  // withdrawal
+  if (decision === "reject") {
+    tx.update(targetRef, { status: "rejected", ...reviewedFields });
+    txNotify(
+      tx, db, admin, memberUid,
+      "Withdrawal rejected",
+      "Your withdrawal request" +
+        (Number.isFinite(amount) ? " of " + money(amount) : "") +
+        " was rejected. No amount was deducted."
+    , pushQueue);
+    return;
+  }
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw new ApiError(400, "Withdrawal amount is invalid.", "invalid-amount");
+  }
+  const userDataByUid = new Map();
+  const memberData = memberUid ? await txReadUser(tx, db, userDataByUid, memberUid) : null;
+  if (!memberData) throw new ApiError(404, "Member account not found.");
+  if (num(memberData.mainBalance, 0) < amount) {
+    throw new ApiError(
+      400,
+      "Member balance is not enough for this withdrawal.",
+      "insufficient-balance"
+    );
+  }
+  const deltas = new Map();
+  addDelta(deltas, memberUid, -amount);
+  txApplyBalanceDeltas(tx, db, admin, userDataByUid, deltas);
+  tx.update(targetRef, { status: "approved", ...reviewedFields });
+  txNotify(
+    tx, db, admin, memberUid,
+    "Withdrawal approved",
+    "Your withdrawal of " + money(amount) +
+      " was approved and will be processed within 7 business days."
+  , pushQueue);
+}
+
+app.post("/api/staff-review", async (req, res) => {
+  const ctx = requireAdmin(res, "Staff review");
+  if (!ctx) return;
+  const { admin, db } = ctx;
+
+  const uid = await authenticate(req, res, admin);
+  if (!uid) return;
+
+  const body = req.body || {};
+  const kind = body.kind;
+  const id = isNonEmptyString(body.id) ? body.id.trim() : "";
+  const decision = body.decision;
+  const collections = {
+    submission: "task_submissions",
+    deposit: "deposits",
+    withdrawal: "withdraws",
+  };
+  if (!collections[kind] || !id || (decision !== "approve" && decision !== "reject")) {
+    return res.status(400).json({
+      ok: false,
+      error:
+        'Expected { kind: "submission" | "deposit" | "withdrawal", id, ' +
+        'decision: "approve" | "reject" }.',
+    });
+  }
+
+  try {
+    const pushQueue = [];
+    await db.runTransaction((tx) =>
+      staffReviewTx(tx, admin, db, { kind, id, decision, actorUid: uid, pushQueue })
+    );
+    await flushPushQueue(admin, db, pushQueue);
+    return res.json({ ok: true, kind, decision, id });
+  } catch (err) {
+    return sendApiError(res, err, "staff-review");
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Phase 3: gateways (Binance Pay / Easypaisa), USDT on-chain, FCM push,
+// auto-approve sweep. All secrets env-only (see .env.example). Money is
+// credited only after the server itself confirms payment with the gateway
+// or on-chain; amounts always come from the recorded deposit / settings,
+// never from the client claim alone.
+// ---------------------------------------------------------------------------
+
+function envBool(name) {
+  return /^(1|true|yes)$/i.test(String(process.env[name] || "").trim());
+}
+
+function binancePayConfigured() {
+  return Boolean(process.env.BINANCE_PAY_API_KEY && process.env.BINANCE_PAY_API_SECRET);
+}
+
+function easypaisaConfigured() {
+  return Boolean(
+    process.env.EASYPAISA_STORE_ID &&
+      process.env.EASYPAISA_USERNAME &&
+      process.env.EASYPAISA_PASSWORD &&
+      process.env.EASYPAISA_HASH_KEY
+  );
+}
+
+async function readSettings(db) {
+  const snap = await db.collection("settings").doc("app").get();
+  return snap.exists ? snap.data() : {};
+}
+
+// fetch with timeout; returns { status, json } (json null when unparsable).
+async function fetchJson(url, options, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs || 15000);
+  try {
+    const response = await fetch(url, { ...options, signal: controller.signal });
+    const text = await response.text();
+    let json = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch (err) {
+      json = null;
+    }
+    return { status: response.status, json };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Unique merchant order id, alphanumeric, <= 32 chars (Binance limit).
+function newMerchantTradeNo(testMode) {
+  return (
+    (testMode ? "TEST" : "GE") +
+    Date.now().toString(36).toUpperCase() +
+    crypto.randomBytes(5).toString("hex").toUpperCase()
+  ).slice(0, 32);
+}
+
+// ---------------------------------------------------------------------------
+// FCM push (best-effort; never throws into a money flow)
+// ---------------------------------------------------------------------------
+
+// entries: [{ uid, token }]. Returns { sent, failed }. Invalid tokens are
+// cleared from the user document so they are not retried forever.
+async function sendPushToTokens(admin, db, entries, title, message) {
+  const valid = (entries || []).filter((e) => e && isNonEmptyString(e.token));
+  if (!valid.length) return { sent: 0, failed: 0 };
+  let sent = 0;
+  let failed = 0;
+  try {
+    const messaging = admin.messaging();
+    for (let i = 0; i < valid.length; i += 500) {
+      const chunk = valid.slice(i, i + 500);
+      const result = await messaging.sendEachForMulticast({
+        tokens: chunk.map((e) => e.token),
+        notification: { title, body: message },
+        data: { title, message },
+      });
+      sent += result.successCount;
+      failed += result.failureCount;
+      const clears = [];
+      result.responses.forEach((r, idx) => {
+        const code = r.error && r.error.code;
+        if (
+          !r.success &&
+          chunk[idx].uid &&
+          (code === "messaging/registration-token-not-registered" ||
+            code === "messaging/invalid-registration-token")
+        ) {
+          clears.push(
+            db
+              .collection("users")
+              .doc(chunk[idx].uid)
+              .update({ fcmToken: "" })
+              .catch(() => {})
+          );
+        }
+      });
+      await Promise.all(clears);
+    }
+  } catch (err) {
+    console.error("push send failed (best-effort, ignored):", err.message);
+    failed += valid.length - sent;
+  }
+  return { sent, failed };
+}
+
+async function sendPushToUser(admin, db, uid, title, message) {
+  try {
+    if (!uid) return { sent: 0, failed: 0 };
+    const snap = await db.collection("users").doc(uid).get();
+    const token = snap.exists ? snap.data().fcmToken : "";
+    if (!isNonEmptyString(token)) return { sent: 0, failed: 0 };
+    return await sendPushToTokens(admin, db, [{ uid, token }], title, message);
+  } catch (err) {
+    console.error("push to user failed (best-effort, ignored):", err.message);
+    return { sent: 0, failed: 1 };
+  }
+}
+
+// Flush notifications collected during a transaction as FCM pushes.
+async function flushPushQueue(admin, db, pushQueue) {
+  if (!Array.isArray(pushQueue) || !pushQueue.length) return;
+  for (const item of pushQueue) {
+    await sendPushToUser(admin, db, item.uid, item.title, item.message);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Binance Pay merchant API
+// Docs: POST https://bpay.binanceapi.com/binancepay/openapi/v2/order and
+// /binancepay/openapi/v2/order/query. Signature = upper-case hex
+// HMAC-SHA512(secret, timestamp + "\n" + nonce + "\n" + body + "\n") with
+// headers BinancePay-Timestamp / -Nonce (32 chars) / -Certificate-SN
+// (API key) / -Signature. Query data.status PAID = paid, data.totalFee
+// (newer: data.orderAmount) = order amount, currency USDT 1:1 with USD.
+// No documented sandbox host: BINANCE_PAY_TEST_MODE only prefixes the
+// merchantTradeNo with TEST and is reported in /api/config — it still
+// needs real merchant keys and never fakes success.
+// ---------------------------------------------------------------------------
+
+async function binancePayRequest(pathname, bodyObject) {
+  const body = JSON.stringify(bodyObject);
+  const timestamp = String(Date.now());
+  const nonce = crypto.randomBytes(16).toString("hex"); // 32 chars
+  const payload = timestamp + "\n" + nonce + "\n" + body + "\n";
+  const signature = crypto
+    .createHmac("sha512", process.env.BINANCE_PAY_API_SECRET)
+    .update(payload)
+    .digest("hex")
+    .toUpperCase();
+  let result;
+  try {
+    result = await fetchJson("https://bpay.binanceapi.com" + pathname, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "BinancePay-Timestamp": timestamp,
+        "BinancePay-Nonce": nonce,
+        "BinancePay-Certificate-SN": process.env.BINANCE_PAY_API_KEY,
+        "BinancePay-Signature": signature,
+      },
+      body,
+    });
+  } catch (err) {
+    throw new ApiError(502, "Could not reach Binance Pay. Please try again.", "gateway-unreachable");
+  }
+  const json = result.json || {};
+  if (result.status !== 200 || json.status !== "SUCCESS" || String(json.code) !== "000000") {
+    console.error(
+      "Binance Pay error:",
+      "http", result.status,
+      "code", json.code || "-",
+      "message", json.errorMessage || "-"
+    );
+    throw new ApiError(
+      502,
+      "Binance Pay refused the request" +
+        (json.errorMessage ? ": " + json.errorMessage : "") +
+        " (code " + (json.code || result.status) + ").",
+      "gateway-error"
+    );
+  }
+  return json.data || {};
+}
+
+async function binancePayCreateOrder(merchantTradeNo, amountUsd) {
+  const data = await binancePayRequest("/binancepay/openapi/v2/order", {
+    env: { terminalType: "WEB" },
+    merchantTradeNo,
+    orderAmount: amountUsd,
+    currency: "USDT",
+    description: "Go Earn Vehari deposit",
+    goods: {
+      goodsType: "02", // virtual goods
+      goodsCategory: "Z000", // others
+      referenceGoodsId: "go-earn-deposit",
+      goodsName: "Go Earn Vehari deposit",
+      goodsDetail: "Balance deposit " + money(amountUsd),
+    },
+  });
+  return {
+    gatewayOrderId: data.prepayId || "",
+    checkoutUrl: data.checkoutUrl || data.universalUrl || "",
+    qrContent: data.qrContent || "",
+  };
+}
+
+async function binancePayQueryOrder(deposit) {
+  const query = { merchantTradeNo: deposit.merchantTradeNo };
+  if (deposit.gatewayOrderId) query.prepayId = deposit.gatewayOrderId;
+  const data = await binancePayRequest("/binancepay/openapi/v2/order/query", query);
+  const paidAmount = num(Number(data.totalFee), NaN);
+  const orderAmount = num(Number(data.orderAmount), NaN);
+  return {
+    paid: data.status === "PAID",
+    gatewayStatus: data.status || "",
+    amount: Number.isFinite(paidAmount) ? paidAmount : orderAmount,
+    currency: data.currency || "",
+    gatewayTxnId: data.transactionId || "",
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Easypaisa (Easypay) REST API — Mobile Account initiate + inquiry.
+// Staging: https://easypaystg.easypaisa.com.pk/easypay-service/rest/v4/
+// Live:    https://easypay.easypaisa.com.pk/easypay-service/rest/v4/
+// POST initiate-ma-transaction { orderId, storeId, transactionAmount,
+// transactionType:"MA", mobileAccountNo, emailAddress, tokenExpiry } and
+// POST inquire-transaction { orderId, storeId, accountNum? }, header
+// Credentials: Base64(username:password). responseCode "0000" = accepted;
+// inquiry transactionStatus "PAID" = paid, transactionAmount in PKR.
+// The hash key belongs to the hosted-checkout (merchantHashedReq) variant
+// and is not sent on this REST flow; it is still required in env so a
+// half-configured merchant account reports as not configured. Some
+// merchant accounts also need EASYPAISA_ACCOUNT_NUM (merchant account
+// number) on inquiry — set it if Easypaisa issued one. Ambiguities here
+// need one live/sandbox merchant test to confirm (see README).
+// ---------------------------------------------------------------------------
+
+function easypaisaBaseUrl() {
+  return envBool("EASYPAISA_TEST_MODE")
+    ? "https://easypaystg.easypaisa.com.pk/easypay-service/rest/v4"
+    : "https://easypay.easypaisa.com.pk/easypay-service/rest/v4";
+}
+
+async function easypaisaRequest(pathname, bodyObject) {
+  const credentials = Buffer.from(
+    process.env.EASYPAISA_USERNAME + ":" + process.env.EASYPAISA_PASSWORD
+  ).toString("base64");
+  let result;
+  try {
+    result = await fetchJson(easypaisaBaseUrl() + pathname, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Credentials: credentials,
+      },
+      body: JSON.stringify(bodyObject),
+    });
+  } catch (err) {
+    throw new ApiError(502, "Could not reach Easypaisa. Please try again.", "gateway-unreachable");
+  }
+  const json = result.json || {};
+  const code = String(json.responseCode == null ? "" : json.responseCode);
+  if (result.status !== 200 || (code && code !== "0000")) {
+    console.error(
+      "Easypaisa error:",
+      "http", result.status,
+      "responseCode", code || "-",
+      "responseDesc", json.responseDesc || "-"
+    );
+    throw new ApiError(
+      502,
+      "Easypaisa refused the request" +
+        (json.responseDesc ? ": " + json.responseDesc : "") +
+        " (code " + (code || result.status) + ").",
+      "gateway-error"
+    );
+  }
+  return json;
+}
+
+// "20261209 173000" style token expiry, 1 hour ahead in PKT (UTC+5).
+function easypaisaTokenExpiry() {
+  const pkt = new Date(Date.now() + 60 * 60 * 1000 + 5 * 60 * 60 * 1000);
+  const pad = (n) => String(n).padStart(2, "0");
+  return (
+    pkt.getUTCFullYear() +
+    pad(pkt.getUTCMonth() + 1) +
+    pad(pkt.getUTCDate()) +
+    " " +
+    pad(pkt.getUTCHours()) +
+    pad(pkt.getUTCMinutes()) +
+    pad(pkt.getUTCSeconds())
+  );
+}
+
+// Normalize a Pakistani mobile number to 03xxxxxxxxx, or "" when invalid.
+function normalizePkPhone(phone) {
+  let digits = String(phone || "").replace(/[^\d]/g, "");
+  if (digits.startsWith("92") && digits.length === 12) digits = "0" + digits.slice(2);
+  return /^03\d{9}$/.test(digits) ? digits : "";
+}
+
+async function easypaisaInitiate(orderId, amountPkr, phone, email) {
+  const data = await easypaisaRequest("/initiate-ma-transaction", {
+    orderId,
+    storeId: process.env.EASYPAISA_STORE_ID,
+    transactionAmount: amountPkr.toFixed(2),
+    transactionType: "MA",
+    mobileAccountNo: phone,
+    emailAddress: email || "",
+    tokenExpiry: easypaisaTokenExpiry(),
+  });
+  return {
+    gatewayOrderId: data.transactionId || "",
+    paymentToken: data.paymentToken || "",
+  };
+}
+
+async function easypaisaInquire(deposit) {
+  const body = {
+    orderId: deposit.merchantTradeNo,
+    storeId: process.env.EASYPAISA_STORE_ID,
+  };
+  if (process.env.EASYPAISA_ACCOUNT_NUM) {
+    body.accountNum = process.env.EASYPAISA_ACCOUNT_NUM;
+  }
+  const data = await easypaisaRequest("/inquire-transaction", body);
+  return {
+    paid: String(data.transactionStatus || "").toUpperCase() === "PAID",
+    gatewayStatus: data.transactionStatus || "",
+    amount: num(Number(data.transactionAmount), NaN),
+    gatewayTxnId: data.transactionId || "",
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Gateway auto deposit endpoints
+// ---------------------------------------------------------------------------
+
+// POST /api/gateway/create-payment
+// Body: { gateway: "binance-pay" | "easypaisa", amount, phone? }
+// Binance Pay amount is USD (USDT 1:1). Easypaisa amount is PKR and the
+// USD credit is amount / settings.pkrRate. A pending deposits document is
+// created only when the gateway is configured; the gateway order is then
+// created server-side. Nothing is credited here — verify-payment does
+// that after querying the gateway.
+app.post("/api/gateway/create-payment", async (req, res) => {
+  const ctx = requireAdmin(res, "Gateway deposit");
+  if (!ctx) return;
+  const { admin, db } = ctx;
+
+  const uid = await authenticate(req, res, admin);
+  if (!uid) return;
+
+  const body = req.body || {};
+  const gateway = body.gateway;
+  const amount = Number(body.amount);
+  if (
+    (gateway !== "binance-pay" && gateway !== "easypaisa") ||
+    !Number.isFinite(amount) ||
+    amount <= 0
+  ) {
+    return res.status(400).json({
+      ok: false,
+      error: 'Expected { gateway: "binance-pay" | "easypaisa", amount: number > 0 }.',
+    });
+  }
+
+  const configured =
+    gateway === "binance-pay" ? binancePayConfigured() : easypaisaConfigured();
+  if (!configured) {
+    return res.status(503).json({
+      ok: false,
+      error:
+        (gateway === "binance-pay" ? "Binance Pay" : "Easypaisa") +
+        " is not configured on the server yet. Manual deposit is still available.",
+      reason: "gateway-not-configured",
+    });
+  }
+
+  try {
+    let amountUsd;
+    let amountPkr = null;
+    let phone = "";
+    if (gateway === "binance-pay") {
+      amountUsd = round2(amount);
+      if (amountUsd < 0.01) {
+        return res.status(400).json({ ok: false, error: "Amount is too small (minimum $0.01)." });
+      }
+    } else {
+      amountPkr = round2(amount);
+      phone = normalizePkPhone(body.phone);
+      if (!phone) {
+        return res.status(400).json({
+          ok: false,
+          error: "A valid Easypaisa mobile number (03xxxxxxxxx) is required.",
+        });
+      }
+      const settings = await readSettings(db);
+      const pkrRate = num(settings.pkrRate, NaN);
+      if (!Number.isFinite(pkrRate) || pkrRate <= 0) {
+        return res.status(400).json({
+          ok: false,
+          error:
+            "PKR rate is not set. Admin must set settings pkrRate (PKR per $1) before Easypaisa deposits.",
+          reason: "pkr-rate-missing",
+        });
+      }
+      amountUsd = round2(amountPkr / pkrRate);
+      if (amountUsd < 0.01) {
+        return res.status(400).json({
+          ok: false,
+          error: "Amount is too small at the current PKR rate (minimum $0.01 credit).",
+        });
+      }
+    }
+
+    const testMode =
+      gateway === "binance-pay"
+        ? envBool("BINANCE_PAY_TEST_MODE")
+        : envBool("EASYPAISA_TEST_MODE");
+    const merchantTradeNo = newMerchantTradeNo(testMode);
+    const depositRef = db.collection("deposits").doc();
+    const depositDoc = {
+      uid,
+      amount: amountUsd,
+      method: gateway === "binance-pay" ? "Binance Pay" : "Easypaisa",
+      gateway,
+      autoDeposit: true,
+      source: "gateway",
+      status: "pending",
+      merchantTradeNo,
+      gatewayOrderId: "",
+      testMode,
+      createdAt: serverTimestamp(admin),
+      updatedAt: serverTimestamp(admin),
+    };
+    if (amountPkr != null) depositDoc.amountPkr = amountPkr;
+    await depositRef.set(depositDoc);
+
+    try {
+      let created;
+      let instructions;
+      if (gateway === "binance-pay") {
+        created = await binancePayCreateOrder(merchantTradeNo, amountUsd);
+        instructions =
+          "Open the Binance Pay checkout (or scan the QR) and pay " +
+          money(amountUsd) +
+          " USDT. Then come back and tap Check & credit.";
+      } else {
+        const userSnap = await db.collection("users").doc(uid).get();
+        const email = userSnap.exists ? userSnap.data().email || "" : "";
+        created = await easypaisaInitiate(merchantTradeNo, amountPkr, phone, email);
+        instructions =
+          "Easypaisa payment request sent to " +
+          phone +
+          " for PKR " +
+          amountPkr.toFixed(2) +
+          ". Approve it in the Easypaisa app (enter your PIN), then tap Check & credit.";
+      }
+      await depositRef.update({
+        gatewayOrderId: created.gatewayOrderId || "",
+        checkoutUrl: created.checkoutUrl || "",
+        qrContent: created.qrContent || "",
+        updatedAt: serverTimestamp(admin),
+      });
+      const response = {
+        ok: true,
+        paymentId: depositRef.id,
+        gateway,
+        amountUsd,
+        instructions,
+      };
+      if (amountPkr != null) response.amountPkr = amountPkr;
+      if (created.checkoutUrl) response.checkoutUrl = created.checkoutUrl;
+      if (created.qrContent) response.qrContent = created.qrContent;
+      response.gatewayOrderId = created.gatewayOrderId || "";
+      response.merchantTradeNo = merchantTradeNo;
+      return res.json(response);
+    } catch (gatewayErr) {
+      // Keep the record as failed (never pending, never credited).
+      await depositRef
+        .update({
+          status: "failed",
+          gatewayError: gatewayErr.message || "Gateway error",
+          updatedAt: serverTimestamp(admin),
+        })
+        .catch(() => {});
+      throw gatewayErr;
+    }
+  } catch (err) {
+    return sendApiError(res, err, "gateway-create-payment");
+  }
+});
+
+// POST /api/gateway/verify-payment
+// Body: { paymentId } — owner only. Queries the gateway server-side and
+// credits only when the gateway confirms PAID and the paid amount matches
+// the recorded amount (within 1 cent USD / exact PKR). Idempotent: an
+// already-approved deposit returns paid without crediting again.
+app.post("/api/gateway/verify-payment", async (req, res) => {
+  const ctx = requireAdmin(res, "Gateway deposit verification");
+  if (!ctx) return;
+  const { admin, db } = ctx;
+
+  const uid = await authenticate(req, res, admin);
+  if (!uid) return;
+
+  const paymentId = isNonEmptyString(req.body && req.body.paymentId)
+    ? req.body.paymentId.trim()
+    : "";
+  if (!paymentId) {
+    return res.status(400).json({ ok: false, error: "Expected { paymentId }." });
+  }
+
+  try {
+    const depositRef = db.collection("deposits").doc(paymentId);
+    const snap = await depositRef.get();
+    if (!snap.exists) throw new ApiError(404, "Payment not found.");
+    const deposit = snap.data();
+    if (deposit.uid !== uid) {
+      throw new ApiError(403, "This payment belongs to another account.");
+    }
+    if (deposit.status === "approved") {
+      return res.json({
+        ok: true,
+        paid: true,
+        status: "approved",
+        amount: round2(num(deposit.amount, 0)),
+      });
+    }
+    if (deposit.gateway !== "binance-pay" && deposit.gateway !== "easypaisa") {
+      throw new ApiError(400, "This is not a gateway payment.", "not-gateway");
+    }
+    if (deposit.status !== "pending") {
+      return res.json({ ok: true, paid: false, status: deposit.status || "pending" });
+    }
+    const configured =
+      deposit.gateway === "binance-pay" ? binancePayConfigured() : easypaisaConfigured();
+    if (!configured) {
+      return res.status(503).json({
+        ok: false,
+        error: "This gateway is not configured on the server yet.",
+        reason: "gateway-not-configured",
+      });
+    }
+
+    const result =
+      deposit.gateway === "binance-pay"
+        ? await binancePayQueryOrder(deposit)
+        : await easypaisaInquire(deposit);
+
+    if (!result.paid) {
+      return res.json({
+        ok: true,
+        paid: false,
+        status: "pending",
+        gatewayStatus: result.gatewayStatus || "",
+      });
+    }
+
+    // Amount must match what was recorded at creation.
+    if (deposit.gateway === "binance-pay") {
+      if (result.currency && result.currency !== "USDT") {
+        throw new ApiError(
+          409,
+          "Paid currency " + result.currency + " does not match USDT. No amount credited.",
+          "amount-mismatch"
+        );
+      }
+      if (!Number.isFinite(result.amount) || Math.abs(round2(result.amount) - round2(deposit.amount)) > 0.01) {
+        throw new ApiError(
+          409,
+          "Paid amount does not match the deposit amount. No amount credited — contact admin.",
+          "amount-mismatch"
+        );
+      }
+    } else {
+      if (
+        !Number.isFinite(result.amount) ||
+        Math.abs(round2(result.amount) - round2(num(deposit.amountPkr, NaN))) > 0.005
+      ) {
+        throw new ApiError(
+          409,
+          "Paid PKR amount does not match the deposit amount. No amount credited — contact admin.",
+          "amount-mismatch"
+        );
+      }
+    }
+
+    const amountUsd = round2(num(deposit.amount, 0));
+    const pushQueue = [];
+    const credited = await db.runTransaction(async (tx) => {
+      const freshSnap = await tx.get(depositRef);
+      if (!freshSnap.exists) throw new ApiError(404, "Payment not found.");
+      const fresh = freshSnap.data();
+      if (fresh.status === "approved") return false; // already credited
+      if (fresh.status !== "pending") {
+        throw new ApiError(409, "This payment is no longer pending.", "already-reviewed");
+      }
+      const userDataByUid = new Map();
+      const memberData = await txReadUser(tx, db, userDataByUid, uid);
+      if (!memberData) throw new ApiError(404, "Member account not found.");
+      const deltas = new Map();
+      addDelta(deltas, uid, amountUsd);
+      txApplyBalanceDeltas(tx, db, admin, userDataByUid, deltas);
+      tx.update(depositRef, {
+        status: "approved",
+        gatewayTxnId: result.gatewayTxnId || "",
+        reviewedAt: serverTimestamp(admin),
+        reviewedBy: "gateway",
+        updatedAt: serverTimestamp(admin),
+      });
+      txNotify(
+        tx, db, admin, uid,
+        "Deposit approved",
+        money(amountUsd) + " deposit added to your balance.",
+        pushQueue
+      );
+      return true;
+    });
+    await flushPushQueue(admin, db, pushQueue);
+    return res.json({
+      ok: true,
+      paid: true,
+      status: "approved",
+      amount: amountUsd,
+      alreadyCredited: !credited,
+    });
+  } catch (err) {
+    return sendApiError(res, err, "gateway-verify-payment");
+  }
+});
+
+// ---------------------------------------------------------------------------
+// USDT on-chain (BEP20 default / TRC20)
+// BEP20 USDT contract 0x55d398326f99059fF775485246999027B3197955 (18 dp),
+// TRC20 USDT contract TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t (6 dp).
+// Deposit verify reads the chain directly (BSC public RPC / TronGrid);
+// auto withdraw signs with USDT_HOT_WALLET_PRIVATE_KEY (env only, never
+// logged) via ethers v6 (BEP20) / tronweb (TRC20). The hot wallet address
+// lives in settings.usdtHotWalletAddress and must match the key.
+// ---------------------------------------------------------------------------
+
+const USDT_BEP20_CONTRACT = "0x55d398326f99059fF775485246999027B3197955";
+const USDT_TRC20_CONTRACT = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t";
+const ERC20_TRANSFER_TOPIC =
+  "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+const ERC20_ABI = [
+  "function balanceOf(address owner) view returns (uint256)",
+  "function transfer(address to, uint256 amount) returns (bool)",
+];
+
+function usdtNetwork(settings) {
+  return settings && settings.usdtNetwork === "trc20" ? "trc20" : "bep20";
+}
+
+function isValidUsdtAddress(network, address) {
+  if (!isNonEmptyString(address)) return false;
+  const value = address.trim();
+  if (network === "bep20") return /^0x[0-9a-fA-F]{40}$/.test(value);
+  try {
+    return getTronWeb().isAddress(value);
+  } catch (err) {
+    return /^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(value);
+  }
+}
+
+let tronWebInstance = null;
+function getTronWeb() {
+  if (tronWebInstance) return tronWebInstance;
+  const { TronWeb } = require("tronweb");
+  const headers = {};
+  if (process.env.TRONGRID_API_KEY) {
+    headers["TRON-PRO-API-KEY"] = process.env.TRONGRID_API_KEY;
+  }
+  tronWebInstance = new TronWeb({
+    fullHost: process.env.TRONGRID_API_URL || "https://api.trongrid.io",
+    headers,
+  });
+  return tronWebInstance;
+}
+
+function tronGridHeaders() {
+  const headers = {};
+  if (process.env.TRONGRID_API_KEY) {
+    headers["TRON-PRO-API-KEY"] = process.env.TRONGRID_API_KEY;
+  }
+  return headers;
+}
+
+// Exact-cent comparison for a BigInt token value.
+function tokenValueMatchesCents(value, decimals, amountUsd) {
+  const cents = BigInt(Math.round(amountUsd * 100));
+  const unitPerCent = 10n ** BigInt(decimals - 2);
+  return value === cents * unitPerCent;
+}
+
+function tokenValueToUsd(value, decimals) {
+  const unitPerCent = 10n ** BigInt(decimals - 2);
+  return Number(value / unitPerCent) / 100;
+}
+
+async function bscRpc(method, params) {
+  let result;
+  try {
+    result = await fetchJson(process.env.BSC_RPC_URL || "https://bsc-dataseed.binance.org", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    });
+  } catch (err) {
+    throw new ApiError(502, "Could not reach the BSC network. Please try again.", "chain-unreachable");
+  }
+  if (!result.json || result.json.error) {
+    const message =
+      result.json && result.json.error ? result.json.error.message : "RPC error";
+    throw new ApiError(502, "BSC network error: " + message, "chain-error");
+  }
+  return result.json.result;
+}
+
+// Verify a BEP20 USDT transfer to the receiving address. Returns
+// { value: BigInt } or throws ApiError with a clear refusal.
+async function verifyBep20Deposit(txid, receivingAddress) {
+  const receipt = await bscRpc("eth_getTransactionReceipt", [txid]);
+  if (!receipt) {
+    throw new ApiError(
+      404,
+      "Transaction not found or not confirmed yet. Wait for confirmation and try again.",
+      "tx-not-found"
+    );
+  }
+  if (receipt.status !== "0x1") {
+    throw new ApiError(400, "This transaction failed on-chain. No amount credited.", "tx-failed");
+  }
+  const receivingTopic =
+    "0x" + "0".repeat(24) + receivingAddress.trim().toLowerCase().replace(/^0x/, "");
+  let total = 0n;
+  let found = false;
+  for (const log of receipt.logs || []) {
+    if (
+      String(log.address || "").toLowerCase() === USDT_BEP20_CONTRACT.toLowerCase() &&
+      log.topics &&
+      String(log.topics[0] || "").toLowerCase() === ERC20_TRANSFER_TOPIC &&
+      String(log.topics[2] || "").toLowerCase() === receivingTopic
+    ) {
+      total += BigInt(log.data);
+      found = true;
+    }
+  }
+  if (!found) {
+    throw new ApiError(
+      400,
+      "No USDT transfer to the deposit address was found in this transaction. No amount credited.",
+      "wrong-address"
+    );
+  }
+  return { value: total, decimals: 18 };
+}
+
+function tronAddressEquals(a, b) {
+  if (!a || !b) return false;
+  if (String(a).toLowerCase() === String(b).toLowerCase()) return true;
+  try {
+    const tronWeb = getTronWeb();
+    const toBase58 = (value) =>
+      String(value).startsWith("T") ? value : tronWeb.address.fromHex(value);
+    return toBase58(a) === toBase58(b);
+  } catch (err) {
+    return false;
+  }
+}
+
+async function verifyTrc20Deposit(txid, receivingAddress) {
+  const base = (process.env.TRONGRID_API_URL || "https://api.trongrid.io").replace(/\/$/, "");
+  let info;
+  let events;
+  try {
+    info = await fetchJson(base + "/wallet/gettransactioninfobyid", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...tronGridHeaders() },
+      body: JSON.stringify({ value: txid }),
+    });
+    events = await fetchJson(base + "/v1/transactions/" + txid + "/events", {
+      headers: tronGridHeaders(),
+    });
+  } catch (err) {
+    throw new ApiError(502, "Could not reach the Tron network. Please try again.", "chain-unreachable");
+  }
+  const infoJson = info.json || {};
+  if (!infoJson.id && !infoJson.blockNumber) {
+    throw new ApiError(
+      404,
+      "Transaction not found or not confirmed yet. Wait for confirmation and try again.",
+      "tx-not-found"
+    );
+  }
+  const receiptResult = infoJson.receipt && infoJson.receipt.result;
+  if (receiptResult && receiptResult !== "SUCCESS") {
+    throw new ApiError(400, "This transaction failed on-chain. No amount credited.", "tx-failed");
+  }
+  let total = 0n;
+  let found = false;
+  for (const event of (events.json && events.json.data) || []) {
+    if (
+      event.event_name === "Transfer" &&
+      tronAddressEquals(event.contract_address, USDT_TRC20_CONTRACT) &&
+      event.result &&
+      tronAddressEquals(event.result.to, receivingAddress.trim())
+    ) {
+      total += BigInt(event.result.value);
+      found = true;
+    }
+  }
+  if (!found) {
+    throw new ApiError(
+      400,
+      "No USDT transfer to the deposit address was found in this transaction. No amount credited.",
+      "wrong-address"
+    );
+  }
+  return { value: total, decimals: 6 };
+}
+
+// POST /api/usdt/verify-deposit
+// Body: { txid, amount } — network + receiving address come from settings
+// (server-side). On success, ONE transaction records the txid create-only
+// (usdt_chain_txns/{network}_{txid}), creates an approved deposit, credits
+// the balance and notifies. Refusals never record the txid.
+app.post("/api/usdt/verify-deposit", async (req, res) => {
+  const ctx = requireAdmin(res, "USDT deposit verification");
+  if (!ctx) return;
+  const { admin, db } = ctx;
+
+  const uid = await authenticate(req, res, admin);
+  if (!uid) return;
+
+  const body = req.body || {};
+  const amount = round2(Number(body.amount));
+  const rawTxid = isNonEmptyString(body.txid) ? body.txid.trim() : "";
+  if (!rawTxid || !Number.isFinite(amount) || amount <= 0) {
+    return res.status(400).json({
+      ok: false,
+      error: "Expected { txid, amount: number > 0 }.",
+    });
+  }
+
+  try {
+    const settings = await readSettings(db);
+    const network = usdtNetwork(settings);
+    const receivingAddress = isNonEmptyString(settings.usdtReceivingAddress)
+      ? settings.usdtReceivingAddress.trim()
+      : "";
+    if (!receivingAddress || !isValidUsdtAddress(network, receivingAddress)) {
+      return res.status(503).json({
+        ok: false,
+        error:
+          "USDT deposit address is not configured. Admin must set it in Settings first.",
+        reason: "usdt-not-configured",
+      });
+    }
+    const txid =
+      network === "bep20"
+        ? rawTxid.toLowerCase()
+        : rawTxid.replace(/^0x/i, "").toLowerCase();
+    const txidValid =
+      network === "bep20"
+        ? /^0x[0-9a-f]{64}$/.test(txid)
+        : /^[0-9a-f]{64}$/.test(txid);
+    if (!txidValid) {
+      return res.status(400).json({
+        ok: false,
+        error:
+          network === "bep20"
+            ? "Invalid transaction hash (expected 0x + 64 hex characters)."
+            : "Invalid transaction ID (expected 64 hex characters).",
+      });
+    }
+
+    const verified =
+      network === "bep20"
+        ? await verifyBep20Deposit(txid, receivingAddress)
+        : await verifyTrc20Deposit(txid, receivingAddress);
+    if (!tokenValueMatchesCents(verified.value, verified.decimals, amount)) {
+      throw new ApiError(
+        409,
+        "On-chain amount (" +
+          money(tokenValueToUsd(verified.value, verified.decimals)) +
+          ") does not match the amount you entered (" +
+          money(amount) +
+          "). No amount credited — check the amount and try again.",
+        "amount-mismatch"
+      );
+    }
+
+    const chainRef = db
+      .collection("usdt_chain_txns")
+      .doc(network + "_" + txid.replace(/^0x/, ""));
+    const depositRef = db.collection("deposits").doc();
+    const pushQueue = [];
+    await db.runTransaction(async (tx) => {
+      const chainSnap = await tx.get(chainRef);
+      if (chainSnap.exists) {
+        throw new ApiError(
+          409,
+          "This transaction has already been used for a deposit. No amount credited again.",
+          "txid-reused"
+        );
+      }
+      const userDataByUid = new Map();
+      const memberData = await txReadUser(tx, db, userDataByUid, uid);
+      if (!memberData) throw new ApiError(404, "Member account not found.");
+      tx.create(chainRef, {
+        uid,
+        network,
+        txid,
+        amount,
+        depositId: depositRef.id,
+        createdAt: serverTimestamp(admin),
+      });
+      tx.set(depositRef, {
+        uid,
+        amount,
+        method: "USDT",
+        gateway: "usdt",
+        autoDeposit: true,
+        source: "gateway",
+        status: "approved",
+        txid,
+        network,
+        reviewedAt: serverTimestamp(admin),
+        reviewedBy: "usdt-verify",
+        createdAt: serverTimestamp(admin),
+        updatedAt: serverTimestamp(admin),
+      });
+      const deltas = new Map();
+      addDelta(deltas, uid, amount);
+      txApplyBalanceDeltas(tx, db, admin, userDataByUid, deltas);
+      txNotify(
+        tx, db, admin, uid,
+        "Deposit approved",
+        money(amount) + " USDT deposit added to your balance.",
+        pushQueue
+      );
+    });
+    await flushPushQueue(admin, db, pushQueue);
+    return res.json({
+      ok: true,
+      paid: true,
+      status: "approved",
+      amount,
+      paymentId: depositRef.id,
+      txid,
+      network,
+    });
+  } catch (err) {
+    if (err && (err.code === 6 || /already exists/i.test(err.message || ""))) {
+      return res.status(409).json({
+        ok: false,
+        error:
+          "This transaction has already been used for a deposit. No amount credited again.",
+        reason: "txid-reused",
+      });
+    }
+    return sendApiError(res, err, "usdt-verify-deposit");
+  }
+});
+
+// Derive the hot wallet address from the env private key (never logged).
+function deriveHotWalletAddress(network) {
+  const key = process.env.USDT_HOT_WALLET_PRIVATE_KEY;
+  if (!key) return "";
+  try {
+    if (network === "bep20") {
+      const { Wallet } = require("ethers");
+      return new Wallet(key.trim()).address;
+    }
+    return getTronWeb().address.fromPrivateKey(key.trim().replace(/^0x/i, ""));
+  } catch (err) {
+    return "";
+  }
+}
+
+function sanitizeChainError(err) {
+  let message = (err && (err.shortMessage || err.message)) || "Send failed";
+  const key = process.env.USDT_HOT_WALLET_PRIVATE_KEY;
+  if (key) message = message.split(key.trim()).join("[redacted]");
+  return String(message).slice(0, 300);
+}
+
+// Read-only hot wallet balances; throws ApiError(400) when USDT or gas is
+// not enough (before any debit).
+async function checkHotWalletFunds(network, hotAddress, amount) {
+  if (network === "bep20") {
+    const { JsonRpcProvider, Contract, parseUnits, formatEther } = require("ethers");
+    const provider = new JsonRpcProvider(
+      process.env.BSC_RPC_URL || "https://bsc-dataseed.binance.org"
+    );
+    const contract = new Contract(USDT_BEP20_CONTRACT, ERC20_ABI, provider);
+    let usdtBalance;
+    let bnbBalance;
+    try {
+      [usdtBalance, bnbBalance] = await Promise.all([
+        contract.balanceOf(hotAddress),
+        provider.getBalance(hotAddress),
+      ]);
+    } catch (err) {
+      throw new ApiError(502, "Could not reach the BSC network. Please try again.", "chain-unreachable");
+    }
+    if (usdtBalance < parseUnits(amount.toFixed(2), 18)) {
+      throw new ApiError(
+        400,
+        "Auto withdraw is temporarily unavailable (hot wallet USDT is low). " +
+          "No amount was deducted — try manual withdrawal or contact admin.",
+        "hot-wallet-low"
+      );
+    }
+    // Rough gas need: ~65k gas; require a small BNB float on top of zero.
+    let gasPrice = 0n;
+    try {
+      const feeData = await provider.getFeeData();
+      gasPrice = feeData.gasPrice || 0n;
+    } catch (err) {
+      gasPrice = 0n;
+    }
+    const gasNeed = gasPrice > 0n ? gasPrice * 100000n : parseUnits("0.0005", 18);
+    if (bnbBalance < gasNeed) {
+      throw new ApiError(
+        400,
+        "Auto withdraw is temporarily unavailable (hot wallet BNB for gas is low: " +
+          formatEther(bnbBalance) +
+          " BNB). No amount was deducted — contact admin.",
+        "hot-wallet-gas-low"
+      );
+    }
+    return;
+  }
+  const tronWeb = getTronWeb();
+  let usdtBalance;
+  let trxBalanceSun;
+  let energyAvailable = 0;
+  try {
+    const contract = await tronWeb.contract().at(USDT_TRC20_CONTRACT);
+    usdtBalance = BigInt((await contract.balanceOf(hotAddress).call()).toString());
+    trxBalanceSun = BigInt(await tronWeb.trx.getBalance(hotAddress));
+    try {
+      const resources = await tronWeb.trx.getAccountResources(hotAddress);
+      energyAvailable = Math.max(
+        0,
+        Number(resources.EnergyLimit || 0) - Number(resources.EnergyUsed || 0)
+      );
+    } catch (err) {
+      energyAvailable = 0;
+    }
+  } catch (err) {
+    if (err instanceof ApiError) throw err;
+    throw new ApiError(502, "Could not reach the Tron network. Please try again.", "chain-unreachable");
+  }
+  if (usdtBalance < BigInt(Math.round(amount * 100)) * 10000n) {
+    throw new ApiError(
+      400,
+      "Auto withdraw is temporarily unavailable (hot wallet USDT is low). " +
+        "No amount was deducted — try manual withdrawal or contact admin.",
+      "hot-wallet-low"
+    );
+  }
+  // TRC20 transfer burns energy; without staked energy it is paid in TRX.
+  if (energyAvailable < 30000 && trxBalanceSun < 1000000n) {
+    throw new ApiError(
+      400,
+      "Auto withdraw is temporarily unavailable (hot wallet TRX/energy for fees is low). " +
+        "No amount was deducted — contact admin.",
+      "hot-wallet-gas-low"
+    );
+  }
+}
+
+// Send USDT from the hot wallet. Returns { txHash, confirmed }.
+// Throws with err.txHash set when broadcast happened but confirmation is
+// unknown — caller must NOT refund in that case.
+async function sendUsdtFromHotWallet(network, toAddress, amount) {
+  const key = process.env.USDT_HOT_WALLET_PRIVATE_KEY.trim();
+  if (network === "bep20") {
+    const { JsonRpcProvider, Wallet, Contract, parseUnits } = require("ethers");
+    const provider = new JsonRpcProvider(
+      process.env.BSC_RPC_URL || "https://bsc-dataseed.binance.org"
+    );
+    const wallet = new Wallet(key, provider);
+    const contract = new Contract(USDT_BEP20_CONTRACT, ERC20_ABI, wallet);
+    const txResponse = await contract.transfer(toAddress, parseUnits(amount.toFixed(2), 18));
+    try {
+      const receipt = await txResponse.wait(1);
+      if (receipt && receipt.status === 0) {
+        const failed = new Error("On-chain transfer failed.");
+        failed.definitiveFailure = true;
+        throw failed;
+      }
+      return { txHash: txResponse.hash, confirmed: true };
+    } catch (err) {
+      if (err.definitiveFailure) throw err;
+      err.txHash = txResponse.hash;
+      throw err;
+    }
+  }
+  const tronWeb = getTronWeb();
+  tronWeb.setPrivateKey(key.replace(/^0x/i, ""));
+  const contract = await tronWeb.contract().at(USDT_TRC20_CONTRACT);
+  const txHash = await contract
+    .transfer(toAddress, Math.round(amount * 100) * 10000)
+    .send({ feeLimit: 100000000 });
+  // Best-effort confirmation check; unknown != failed.
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+    const info = await tronWeb.trx.getTransactionInfo(txHash);
+    const result = info && info.receipt && info.receipt.result;
+    if (result && result !== "SUCCESS") {
+      const failed = new Error("On-chain transfer failed (" + result + ").");
+      failed.definitiveFailure = true;
+      throw failed;
+    }
+    return { txHash, confirmed: Boolean(result) };
+  } catch (err) {
+    if (err.definitiveFailure) throw err;
+    return { txHash, confirmed: false };
+  }
+}
+
+// POST /api/usdt/auto-withdraw
+// Body: { amount, address, clientRequestId? }
+// Pre-checks everything (upgrade gate, balance, hot wallet USDT + gas)
+// before debiting. Then debit + withdraws doc (processing) in one
+// transaction, send on-chain, mark approved with txHash. Definitive send
+// failure refunds in full; broadcast-but-unconfirmed never refunds.
+app.post("/api/usdt/auto-withdraw", async (req, res) => {
+  const ctx = requireAdmin(res, "USDT auto withdraw");
+  if (!ctx) return;
+  const { admin, db } = ctx;
+
+  const uid = await authenticate(req, res, admin);
+  if (!uid) return;
+
+  const body = req.body || {};
+  const amount = round2(Number(body.amount));
+  const address = isNonEmptyString(body.address) ? body.address.trim() : "";
+  const clientRequestId = isNonEmptyString(body.clientRequestId)
+    ? body.clientRequestId.trim()
+    : "";
+  if (!Number.isFinite(amount) || amount <= 0 || !address) {
+    return res.status(400).json({
+      ok: false,
+      error: "Expected { amount: number > 0, address: string }.",
+    });
+  }
+  if (clientRequestId && !/^[A-Za-z0-9_-]{1,64}$/.test(clientRequestId)) {
+    return res.status(400).json({ ok: false, error: "Invalid clientRequestId." });
+  }
+
+  try {
+    const settings = await readSettings(db);
+    const network = usdtNetwork(settings);
+    const hotAddress = isNonEmptyString(settings.usdtHotWalletAddress)
+      ? settings.usdtHotWalletAddress.trim()
+      : "";
+    if (!process.env.USDT_HOT_WALLET_PRIVATE_KEY || !hotAddress) {
+      return res.status(503).json({
+        ok: false,
+        error:
+          "USDT auto withdraw is not configured yet. Manual withdrawal is still available.",
+        reason: "usdt-auto-withdraw-not-configured",
+      });
+    }
+    const derived = deriveHotWalletAddress(network);
+    const addressMatches =
+      network === "bep20"
+        ? derived.toLowerCase() === hotAddress.toLowerCase()
+        : tronAddressEquals(derived, hotAddress);
+    if (!derived || !addressMatches) {
+      console.error(
+        "USDT auto withdraw: hot wallet key/address mismatch (settings address " +
+          hotAddress +
+          ", derived " +
+          (derived || "invalid key") +
+          "). Refusing to send."
+      );
+      return res.status(503).json({
+        ok: false,
+        error:
+          "USDT auto withdraw is misconfigured (hot wallet address does not match the server key). Contact admin.",
+        reason: "hot-wallet-mismatch",
+      });
+    }
+    if (!isValidUsdtAddress(network, address)) {
+      return res.status(400).json({
+        ok: false,
+        error:
+          network === "bep20"
+            ? "Invalid BEP20 wallet address (expected 0x + 40 hex characters)."
+            : "Invalid TRC20 wallet address (expected a T... address).",
+      });
+    }
+    const autoMin = num(settings.usdtAutoWithdrawMin, 1);
+    if (amount < autoMin) {
+      return res.status(400).json({
+        ok: false,
+        error: "Minimum auto withdrawal is " + money(autoMin) + ".",
+        reason: "below-minimum",
+      });
+    }
+
+    // Dedupe pre-check (also enforced create-only inside the transaction).
+    const withdrawRef = clientRequestId
+      ? db.collection("withdraws").doc("auto_" + uid + "_" + clientRequestId)
+      : db.collection("withdraws").doc();
+    if (clientRequestId) {
+      const existing = await withdrawRef.get();
+      if (existing.exists) {
+        const data = existing.data();
+        return res.json({
+          ok: data.status !== "failed",
+          duplicate: true,
+          status: data.status || "processing",
+          amount: round2(num(data.amount, amount)),
+          txHash: data.txHash || "",
+          withdrawalId: withdrawRef.id,
+        });
+      }
+    }
+
+    const userSnap = await db.collection("users").doc(uid).get();
+    if (!userSnap.exists) throw new ApiError(404, "Member account not found.");
+    const member = userSnap.data();
+    if (member.upgradeStatus !== true && member.isAdmin !== true) {
+      throw new ApiError(
+        403,
+        "Upgrade your account first to withdraw.",
+        "upgrade-first"
+      );
+    }
+    if (num(member.mainBalance, 0) < amount) {
+      throw new ApiError(400, "Your balance is not enough for this withdrawal.", "insufficient-balance");
+    }
+
+    await checkHotWalletFunds(network, hotAddress, amount);
+
+    // Debit + processing record in one transaction.
+    const debit = await db.runTransaction(async (tx) => {
+      if (clientRequestId) {
+        const existing = await tx.get(withdrawRef);
+        if (existing.exists) return { duplicate: true, data: existing.data() };
+      }
+      const userDataByUid = new Map();
+      const memberData = await txReadUser(tx, db, userDataByUid, uid);
+      if (!memberData) throw new ApiError(404, "Member account not found.");
+      if (memberData.upgradeStatus !== true && memberData.isAdmin !== true) {
+        throw new ApiError(403, "Upgrade your account first to withdraw.", "upgrade-first");
+      }
+      if (num(memberData.mainBalance, 0) < amount) {
+        throw new ApiError(400, "Your balance is not enough for this withdrawal.", "insufficient-balance");
+      }
+      const deltas = new Map();
+      addDelta(deltas, uid, -amount);
+      txApplyBalanceDeltas(tx, db, admin, userDataByUid, deltas);
+      const doc = {
+        uid,
+        amount,
+        method: "Binance USDT",
+        account: address,
+        status: "processing",
+        autoWithdraw: true,
+        network,
+        createdAt: serverTimestamp(admin),
+        updatedAt: serverTimestamp(admin),
+      };
+      if (clientRequestId) tx.create(withdrawRef, doc);
+      else tx.set(withdrawRef, doc);
+      return { duplicate: false };
+    });
+    if (debit.duplicate) {
+      const data = debit.data || {};
+      return res.json({
+        ok: data.status !== "failed",
+        duplicate: true,
+        status: data.status || "processing",
+        amount: round2(num(data.amount, amount)),
+        txHash: data.txHash || "",
+        withdrawalId: withdrawRef.id,
+      });
+    }
+
+    // Send on-chain (outside any transaction).
+    let sent;
+    try {
+      sent = await sendUsdtFromHotWallet(network, address, amount);
+    } catch (sendErr) {
+      if (sendErr.txHash && !sendErr.definitiveFailure) {
+        // Broadcast but unconfirmed: keep the debit, flag for admin check.
+        await withdrawRef
+          .update({
+            txHash: sendErr.txHash,
+            errorNote: "Broadcast but confirmation unknown: " + sanitizeChainError(sendErr),
+            updatedAt: serverTimestamp(admin),
+          })
+          .catch(() => {});
+        return res.status(202).json({
+          ok: false,
+          status: "processing",
+          amount,
+          txHash: sendErr.txHash,
+          withdrawalId: withdrawRef.id,
+          error:
+            "Withdrawal was sent but confirmation is not known yet. Do not retry — " +
+            "check the transaction hash or contact admin.",
+          reason: "send-unconfirmed",
+        });
+      }
+      // Definitive failure: refund in full.
+      const pushQueue = [];
+      await db.runTransaction(async (tx) => {
+        const freshSnap = await tx.get(withdrawRef);
+        if (!freshSnap.exists || freshSnap.data().status !== "processing") return;
+        const userDataByUid = new Map();
+        const memberData = await txReadUser(tx, db, userDataByUid, uid);
+        if (memberData) {
+          const deltas = new Map();
+          addDelta(deltas, uid, amount);
+          txApplyBalanceDeltas(tx, db, admin, userDataByUid, deltas);
+        }
+        tx.update(withdrawRef, {
+          status: "failed",
+          errorNote: sanitizeChainError(sendErr),
+          updatedAt: serverTimestamp(admin),
+        });
+        txNotify(
+          tx, db, admin, uid,
+          "Withdrawal failed",
+          "Your auto withdrawal of " + money(amount) +
+            " could not be sent. The amount was returned to your balance.",
+          pushQueue
+        );
+      });
+      await flushPushQueue(admin, db, pushQueue);
+      console.error("USDT auto withdraw send failed (refunded):", sanitizeChainError(sendErr));
+      return res.status(502).json({
+        ok: false,
+        status: "failed",
+        amount,
+        withdrawalId: withdrawRef.id,
+        error:
+          "Withdrawal could not be sent. The amount was returned to your balance. Please try again later.",
+        reason: "send-failed",
+      });
+    }
+
+    const pushQueue = [];
+    await db.runTransaction(async (tx) => {
+      tx.update(withdrawRef, {
+        status: "approved",
+        txHash: sent.txHash,
+        sentAt: serverTimestamp(admin),
+        reviewedAt: serverTimestamp(admin),
+        reviewedBy: "usdt-auto",
+        updatedAt: serverTimestamp(admin),
+      });
+      txNotify(
+        tx, db, admin, uid,
+        "Withdrawal sent",
+        money(amount) + " USDT sent to your wallet. Transaction: " + sent.txHash,
+        pushQueue
+      );
+    });
+    await flushPushQueue(admin, db, pushQueue);
+    return res.json({
+      ok: true,
+      status: "approved",
+      amount,
+      txHash: sent.txHash,
+      withdrawalId: withdrawRef.id,
+      network,
+    });
+  } catch (err) {
+    return sendApiError(res, err, "usdt-auto-withdraw");
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Announcement push (client writes the in-app announcement doc itself,
+// then calls this to push to every member with an FCM token)
+// ---------------------------------------------------------------------------
+
+// POST /api/push/announcement  Body: { title, message } — admin only.
+app.post("/api/push/announcement", async (req, res) => {
+  const ctx = requireAdmin(res, "Announcement push");
+  if (!ctx) return;
+  const { admin, db } = ctx;
+
+  const uid = await authenticate(req, res, admin);
+  if (!uid) return;
+
+  const title = isNonEmptyString(req.body && req.body.title) ? req.body.title.trim() : "";
+  const message = isNonEmptyString(req.body && req.body.message)
+    ? req.body.message.trim()
+    : "";
+  if (!title || !message || title.length > 200 || message.length > 1000) {
+    return res.status(400).json({
+      ok: false,
+      error: "Expected { title, message } (title <= 200 chars, message <= 1000 chars).",
+    });
+  }
+
+  try {
+    const callerSnap = await db.collection("users").doc(uid).get();
+    const caller = callerSnap.exists ? callerSnap.data() : null;
+    if (!caller || caller.isAdmin !== true) {
+      throw new ApiError(403, "Only admin accounts can send announcements.");
+    }
+    const usersSnap = await db.collection("users").limit(5000).get();
+    const entries = [];
+    usersSnap.forEach((doc) => {
+      const token = doc.data().fcmToken;
+      if (isNonEmptyString(token)) entries.push({ uid: doc.id, token });
+    });
+    const result = await sendPushToTokens(admin, db, entries, title, message);
+    return res.json({ ok: true, sent: result.sent, failed: result.failed });
+  } catch (err) {
+    return sendApiError(res, err, "push-announcement");
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Auto-approve sweep
+// (1) Pending Approval Timer (settings.autoApproveHours > 0): manual
+//     deposits (never gateway) + admin-task submissions pending longer
+//     than the timer are approved with the same money effects as staff
+//     review. Withdrawals are NEVER auto-approved.
+// (2) Poster auto-approve: pending submissions on poster tasks older than
+//     task.autoApproveDays (1-7) are approved with full poster settlement.
+// Safety: createdAt must parse to a real timestamp — missing/invalid is
+// skipped and counted, never treated as epoch-old. Batch capped per run,
+// per-item errors logged and skipped, pending guards make it idempotent.
+// ---------------------------------------------------------------------------
+
+function parseTimestampMs(value) {
+  if (value == null) return null;
+  if (typeof value.toMillis === "function") {
+    const ms = value.toMillis();
+    return Number.isFinite(ms) && ms > 0 ? ms : null;
+  }
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isFinite(ms) && ms > 0 ? ms : null;
+  }
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+    // Seconds vs milliseconds: realistic ms timestamps exceed 1e11.
+    return value < 1e11 ? value * 1000 : value;
+  }
+  if (typeof value === "string" && value.trim()) {
+    const asNumber = Number(value);
+    if (Number.isFinite(asNumber) && asNumber > 0) return parseTimestampMs(asNumber);
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) && ms > 0 ? ms : null;
+  }
+  if (typeof value === "object" && typeof value.seconds === "number") {
+    return value.seconds * 1000 + Math.floor((value.nanoseconds || 0) / 1e6);
+  }
+  return null;
+}
+
+let sweepRunning = false;
+
+async function runAutoApproveSweep(admin, db) {
+  if (sweepRunning) return;
+  sweepRunning = true;
+  const summary = {
+    depositsApproved: 0,
+    adminSubmissionsApproved: 0,
+    posterSubmissionsApproved: 0,
+    skippedInvalidCreatedAt: 0,
+    skippedAlreadyReviewed: 0,
+    errors: 0,
+  };
+  try {
+    const settings = await readSettings(db);
+    const now = Date.now();
+    const autoApproveHours = num(settings.autoApproveHours, 0);
+    const taskCache = new Map();
+    async function readTask(taskId) {
+      if (!taskCache.has(taskId)) {
+        const snap = await db.collection("tasks").doc(taskId).get();
+        taskCache.set(taskId, snap.exists ? snap.data() : null);
+      }
+      return taskCache.get(taskId);
+    }
+
+    async function approveOne(label, settle) {
+      const pushQueue = [];
+      try {
+        await db.runTransaction((tx) => settle(tx, pushQueue));
+        await flushPushQueue(admin, db, pushQueue);
+        return true;
+      } catch (err) {
+        if (err instanceof ApiError && err.reason === "already-reviewed") {
+          summary.skippedAlreadyReviewed += 1;
+        } else {
+          summary.errors += 1;
+          console.error("auto-approve sweep:", label, "failed:", err.message);
+        }
+        return false;
+      }
+    }
+
+    // (1a) Manual deposits past the Pending Approval Timer.
+    if (autoApproveHours > 0) {
+      const cutoff = now - autoApproveHours * 60 * 60 * 1000;
+      const depositsSnap = await db
+        .collection("deposits")
+        .where("status", "==", "pending")
+        .limit(200)
+        .get();
+      let processed = 0;
+      for (const doc of depositsSnap.docs) {
+        if (processed >= 50) break;
+        const deposit = doc.data();
+        const isGateway =
+          Boolean(deposit.gateway) ||
+          deposit.autoDeposit === true ||
+          deposit.source === "gateway";
+        if (isGateway) continue; // gateway deposits verify with the gateway
+        const createdMs = parseTimestampMs(deposit.createdAt);
+        if (createdMs == null) {
+          summary.skippedInvalidCreatedAt += 1;
+          continue;
+        }
+        if (createdMs > cutoff) continue;
+        processed += 1;
+        const done = await approveOne("deposit " + doc.id, (tx, pushQueue) =>
+          staffReviewTx(tx, admin, db, {
+            kind: "deposit",
+            id: doc.id,
+            decision: "approve",
+            actorUid: "system",
+            pushQueue,
+          })
+        );
+        if (done) summary.depositsApproved += 1;
+      }
+    }
+
+    // (1b) + (2) Pending submissions: admin tasks use the timer, poster
+    // tasks use their own autoApproveDays.
+    const submissionsSnap = await db
+      .collection("task_submissions")
+      .where("status", "==", "pending")
+      .limit(200)
+      .get();
+    let adminProcessed = 0;
+    let posterProcessed = 0;
+    for (const doc of submissionsSnap.docs) {
+      const submission = doc.data();
+      if (!submission.taskId) continue;
+      const task = await readTask(submission.taskId);
+      if (!task) continue;
+      const createdMs = parseTimestampMs(submission.createdAt);
+      if (createdMs == null) {
+        summary.skippedInvalidCreatedAt += 1;
+        continue;
+      }
+      if (!task.postedBy) {
+        if (autoApproveHours <= 0 || adminProcessed >= 50) continue;
+        if (createdMs > now - autoApproveHours * 60 * 60 * 1000) continue;
+        adminProcessed += 1;
+        const done = await approveOne("admin submission " + doc.id, (tx, pushQueue) =>
+          staffReviewTx(tx, admin, db, {
+            kind: "submission",
+            id: doc.id,
+            decision: "approve",
+            actorUid: "system",
+            pushQueue,
+          })
+        );
+        if (done) summary.adminSubmissionsApproved += 1;
+      } else {
+        const days = Math.floor(num(task.autoApproveDays, 0));
+        if (days < 1 || days > 7 || posterProcessed >= 50) continue;
+        if (createdMs > now - days * 24 * 60 * 60 * 1000) continue;
+        posterProcessed += 1;
+        const done = await approveOne("poster submission " + doc.id, (tx, pushQueue) =>
+          posterSettleTx(tx, admin, db, {
+            submissionId: doc.id,
+            decision: "approve",
+            actorUid: "system",
+            pushQueue,
+          })
+        );
+        if (done) summary.posterSubmissionsApproved += 1;
+      }
+    }
+  } catch (err) {
+    summary.errors += 1;
+    console.error("auto-approve sweep failed:", err.message);
+  } finally {
+    sweepRunning = false;
+    console.log("auto-approve sweep:", JSON.stringify(summary));
+  }
+}
+
+function startAutoApproveSweep() {
+  const raw = process.env.AUTO_APPROVE_SWEEP_MINUTES;
+  const minutes = raw == null || raw === "" ? 15 : Number(raw);
+  if (!Number.isFinite(minutes) || minutes <= 0) {
+    console.log("Auto-approve sweep disabled (AUTO_APPROVE_SWEEP_MINUTES=0).");
+    return;
+  }
+  if (!getAdmin()) {
+    console.warn(
+      "Auto-approve sweep disabled: no service account (" + adminInitError + ")."
+    );
+    return;
+  }
+  const admin = require("firebase-admin");
+  const db = admin.firestore();
+  const first = setTimeout(() => runAutoApproveSweep(admin, db), 30000);
+  if (first.unref) first.unref();
+  const interval = setInterval(
+    () => runAutoApproveSweep(admin, db),
+    minutes * 60 * 1000
+  );
+  if (interval.unref) interval.unref();
+  console.log(
+    "Auto-approve sweep on: first run in 30s, then every " + minutes + " minute(s)."
+  );
+}
+
+// Best-effort startup check that the env hot-wallet key matches the
+// settings address. The auto-withdraw endpoint re-checks before sending.
+async function checkHotWalletAtStartup() {
+  if (!process.env.USDT_HOT_WALLET_PRIVATE_KEY) return;
+  if (!getAdmin()) {
+    console.warn(
+      "USDT hot wallet key is set but there is no service account — " +
+        "key/address check deferred until both are configured."
+    );
+    return;
+  }
+  try {
+    const admin = require("firebase-admin");
+    const settings = await readSettings(admin.firestore());
+    const network = usdtNetwork(settings);
+    const hotAddress = isNonEmptyString(settings.usdtHotWalletAddress)
+      ? settings.usdtHotWalletAddress.trim()
+      : "";
+    if (!hotAddress) {
+      console.warn(
+        "USDT hot wallet key is set but settings.usdtHotWalletAddress is empty — " +
+          "set it in Admin Settings (auto withdraw stays off until then)."
+      );
+      return;
+    }
+    const derived = deriveHotWalletAddress(network);
+    const matches =
+      network === "bep20"
+        ? derived.toLowerCase() === hotAddress.toLowerCase()
+        : tronAddressEquals(derived, hotAddress);
+    if (matches) {
+      console.log("USDT hot wallet ready (" + network + ", " + hotAddress + ").");
+    } else {
+      console.error(
+        "USDT hot wallet MISMATCH: settings address " +
+          hotAddress +
+          " does not match the env key (derived " +
+          (derived || "invalid key") +
+          "). Auto withdraw will refuse until fixed."
+      );
+    }
+  } catch (err) {
+    console.error("USDT hot wallet startup check failed:", err.message);
+  }
+}
+
+
+// Unknown API routes: JSON 404 (never the SPA shell).
+app.use("/api/", (req, res) => {
+  res.status(404).json({ ok: false, error: "Unknown API endpoint." });
+});
+
+// ---------------------------------------------------------------------------
+// Static frontend + SPA fallback
+// ---------------------------------------------------------------------------
+app.use(express.static(path.join(__dirname, "public"), { index: "index.html" }));
+app.get("*", (req, res) => {
+  res.sendFile(path.join(__dirname, "public", "index.html"));
+});
+
+app.listen(PORT, () => {
+  console.log("Go Earn Vehari standalone listening on port " + PORT);
+  startAutoApproveSweep();
+  checkHotWalletAtStartup();
+  if (!getAdmin()) {
+    console.warn(
+      "Note: " +
+        adminInitError +
+        " — app runs, but the /api settlement endpoints will return 503 until it is set."
+    );
+  }
+});
