@@ -468,3 +468,16 @@ se deta hai (VPS par default 3000).
 - **Wallet:** Cashback Earnings card ab asal approved orders+claims se
   banta hai (Last 3 Months + Current Month, pending alag).
 - Employee ko store management nahi milta — sirf admin.
+
+## Poster profile box (2026-12-14)
+
+- Task submit page par SproutGigs-style poster info box: **Done**
+  (approved of workers), **Poster** naam (admin task par "Admin",
+  email kabhi nahi), **Time to rate** (auto-approve days), **Category**,
+  **Member since** (poster account ki umar), **Poster stats**
+  (approved / approval %; koi reviewed submission na ho to "New poster").
+- Data server endpoint `GET /api/poster-profile?taskId=...` se aata hai
+  (ID-token verified, sirf aggregate stats — email/balance kabhi nahi).
+  Service account na ho to box basic fields (Done/Time to rate/Category)
+  dikha kar gracefully degrade ho jata hai. Money/submission logic
+  change nahi hui.

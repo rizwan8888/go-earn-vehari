@@ -59,6 +59,7 @@
     authMode: "login",   // login | signup | forgot
     menuOpen: false,
     sheet: null,         // { type: 'proof'|'deposit'|'withdraw'|'upgrade-first', taskId? }
+    posterProfiles: {},  // taskId -> { loading, data, error } (poster info box)
     categoryFilter: "all",
     storeCategory: "all",
     storeTab: "products", // products|shops|mine
@@ -610,6 +611,75 @@
   function sgHead(text) {
     return '<h3 class="sg-head"><span class="q-badge" aria-hidden="true">?</span>' + esc(text) + "</h3>";
   }
+
+  // Poster profile/info box on the submit page (SproutGigs-style):
+  // Done, Poster, Time to rate, Category, Member since, Poster stats.
+  // Name/member-since/stats come from /api/poster-profile (aggregate
+  // only, no email); basic fields render immediately and the box
+  // degrades gracefully if the server cannot answer.
+  // poster-profile-format:start
+  const memberSinceText = (ms, now) => {
+    const t = Number(ms) || 0;
+    if (!t) return "—";
+    const days = Math.floor(((now || Date.now()) - t) / 86400000);
+    if (days < 1) return "Today";
+    if (days === 1) return "1 day ago";
+    if (days < 30) return days + " days ago";
+    const months = Math.floor(days / 30);
+    if (months === 1) return "1 month ago";
+    if (days < 365) return months + " months ago";
+    const years = Math.floor(days / 365);
+    return years === 1 ? "1 yr ago" : years + " yrs ago";
+  };
+  const posterStatsText = (poster) => {
+    if (!poster || !Number(poster.reviewedCount)) return "New poster";
+    const rate = poster.approvalRate == null ? "—" : Math.round(Number(poster.approvalRate)) + "%";
+    return (Number(poster.approvedCount) || 0) + " / " + rate;
+  };
+  const timeToRateText = (task) => {
+    const days = Math.floor(Number(task && task.autoApproveDays) || 0);
+    if (!days) return "—";
+    return days === 1 ? "1 day" : days + " days";
+  };
+  // poster-profile-format:end
+
+  function posterProfileBoxHtml(task) {
+    const entry = S.posterProfiles[task.id];
+    if (!entry) loadPosterProfile(task.id);
+    const poster = entry && entry.data;
+    const loading = !entry || entry.loading;
+    const total = workerCount(task);
+    const done = Math.max(0, Math.floor(approvedCount(task)) || 0);
+    const item = (label, value) =>
+      '<div class="poster-item"><div class="poster-label">' + label + "</div>" +
+      '<div class="poster-value">' + esc(value) + "</div></div>";
+    return '<section class="poster-box" id="poster-profile-box" aria-label="Poster profile">' +
+      item("Done", total > 0 ? done + " of " + total : String(done)) +
+      item("Poster", poster ? poster.name : loading ? "…" : task.postedBy ? "Poster" : "Admin") +
+      item("Time to rate", timeToRateText(task)) +
+      item("Category", categoryLabel(taskCategory(task))) +
+      item("Member since", poster ? memberSinceText(poster.memberSince) : loading ? "…" : "—") +
+      item("Poster stats", poster ? posterStatsText(poster) : loading ? "…" : "New poster") +
+      "</section>";
+  }
+
+  async function loadPosterProfile(taskId) {
+    if (S.posterProfiles[taskId]) return;
+    S.posterProfiles[taskId] = { loading: true, data: null, error: "" };
+    try {
+      const data = await apiGet("/api/poster-profile?taskId=" + encodeURIComponent(taskId));
+      S.posterProfiles[taskId] = { loading: false, data: data.poster || null, error: "" };
+    } catch (err) {
+      S.posterProfiles[taskId] = { loading: false, data: null, error: (err && err.message) || "" };
+    }
+    // Update only the box node — a full render would clear any proof
+    // file/text the worker already selected.
+    const box = document.getElementById("poster-profile-box");
+    const task = S.tasks.find((t) => t.id === taskId);
+    if (box && task && S.sheet && S.sheet.type === "proof" && S.sheet.taskId === taskId) {
+      box.outerHTML = posterProfileBoxHtml(task);
+    }
+  }
   function proofSheetHtml(task) {
     const reqs = proofRequirements(task);
     const fields = reqs.map((r, i) => {
@@ -637,6 +707,7 @@
       (r.required ? "" : " (optional)"));
     return '<h2 class="sg-title">' + esc(task.title || "Task") + "</h2>" +
       '<p class="muted small">Reward: <strong>+' + money(task.reward) + "</strong></p>" +
+      posterProfileBoxHtml(task) +
       '<section class="sg-section">' + sgHead("What is expected from freelancers?") +
         '<ol class="sg-list">' + expected.map((s) => "<li>" + esc(s) + "</li>").join("") + "</ol></section>" +
       '<section class="sg-section">' + sgHead("Required proof that task was finished?") +

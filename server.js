@@ -1113,6 +1113,87 @@ function validateShopBody(body) {
   };
 }
 
+// GET /api/poster-profile?taskId=<id> — public poster info box for the
+// task submit page (SproutGigs-style): display name, member-since and
+// aggregate review stats across the poster's tasks. Aggregate only —
+// email, balance and other private user fields are never returned.
+// Admin tasks (postedBy "") show as "Admin"; stats cover admin tasks.
+app.get("/api/poster-profile", async (req, res) => {
+  const ctx = requireAdmin(res, "Poster profile");
+  if (!ctx) return;
+  const { admin, db } = ctx;
+  const uid = await authenticate(req, res, admin);
+  if (!uid) return;
+  const taskId = String(req.query.taskId || "").trim();
+  if (!taskId) return res.status(400).json({ ok: false, error: "Missing taskId." });
+  try {
+    const taskSnap = await db.collection("tasks").doc(taskId).get();
+    if (!taskSnap.exists) {
+      return res.status(404).json({ ok: false, error: "Task nahi mila." });
+    }
+    const task = taskSnap.data() || {};
+    const posterUid = typeof task.postedBy === "string" ? task.postedBy : "";
+    const isAdminTask = !posterUid;
+    const profileUid = posterUid ||
+      (typeof task.createdByAdmin === "string" ? task.createdByAdmin : "");
+
+    let name = isAdminTask ? "Admin" : "Poster";
+    let memberSince = null;
+    if (profileUid) {
+      const userSnap = await db.collection("users").doc(profileUid).get();
+      if (userSnap.exists) {
+        const user = userSnap.data() || {};
+        if (!isAdminTask && isNonEmptyString(user.name)) {
+          // Never show an email address as the display name.
+          name = user.name.trim().split("@")[0].slice(0, 60) || "Poster";
+        }
+        memberSince = tsMillis(user.createdAt) || null;
+      }
+    }
+
+    // Reviewed submissions across this poster's tasks. Submissions carry
+    // posterUid ("" for admin tasks); older ones may not, so also match
+    // by the poster's task ids and dedupe by submission id.
+    const tasksSnap = await db.collection("tasks")
+      .where("postedBy", "==", posterUid).limit(200).get();
+    const taskIds = tasksSnap.docs.map((d) => d.id);
+    if (!taskIds.includes(taskId)) taskIds.push(taskId);
+    const queries = [
+      db.collection("task_submissions").where("posterUid", "==", posterUid).limit(1000).get(),
+    ];
+    for (let i = 0; i < taskIds.length; i += 30) {
+      queries.push(db.collection("task_submissions")
+        .where("taskId", "in", taskIds.slice(i, i + 30)).limit(1000).get());
+    }
+    const snaps = await Promise.all(queries);
+    const byId = new Map();
+    snaps.forEach((snap) => snap.docs.forEach((d) => byId.set(d.id, d.data() || {})));
+    let approvedCount = 0;
+    let reviewedCount = 0;
+    byId.forEach((s) => {
+      const status = String(s.status || "").toLowerCase();
+      if (status === "approved") { approvedCount++; reviewedCount++; }
+      else if (status === "rejected") { reviewedCount++; }
+    });
+
+    return res.json({
+      ok: true,
+      poster: {
+        name,
+        isAdmin: isAdminTask,
+        memberSince,
+        approvedCount,
+        reviewedCount,
+        approvalRate: reviewedCount
+          ? Math.round((approvedCount / reviewedCount) * 100)
+          : null,
+      },
+    });
+  } catch (err) {
+    return sendApiError(res, err, "poster profile");
+  }
+});
+
 // GET /api/store/catalog — active products + shops for signed-in users.
 app.get("/api/store/catalog", async (req, res) => {
   const ctx = requireAdmin(res, "Store");
