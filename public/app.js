@@ -2149,7 +2149,7 @@
       : [{ label: "Proof 1", type: "screenshot" }];
     d.workerCount = Math.min(kind === "admin" ? 5000 : 6000,
       Math.max(1, workerCount(src) || d.workerCount));
-    d.reward = kind === "admin" ? (Number(src.reward) || 0) : 0.10;
+    d.reward = kind === "admin" ? (Number(src.reward) || 0) : clampPosterReward(src.reward);
     d.maxPos = kind === "admin" ? 1 : (Number(src.maxPos) || 1);
     d.autoApproveDays = Number(src.autoApproveDays) || 7;
     return d;
@@ -2170,7 +2170,25 @@
   const isTemplateMode = () => S.draft && S.draft.mode.indexOf("template-") === 0;
   const FREE_FEE_TASKS = 10;
   const posterFeeFor = (postedCount) => (postedCount < FREE_FEE_TASKS ? 0 : 1);
-  const posterHold = (workers, fee) => round2(workers * 0.10 + (fee == null ? 1 : fee) + workers * 0.01);
+  // Poster reward per worker: poster-chosen $0.10–$5.00. All hold math
+  // in cents to avoid float errors. Commission pool per worker matches
+  // server settlement: round2(reward * 0.1) per approval.
+  const POSTER_REWARD_MIN_CENTS = 10;
+  const POSTER_REWARD_MAX_CENTS = 500;
+  const posterRewardCents = (value) => Math.round((Number(value) || 0) * 100);
+  const clampPosterReward = (value) => {
+    const cents = posterRewardCents(value);
+    const clamped = Number.isFinite(cents) && cents > 0
+      ? Math.min(POSTER_REWARD_MAX_CENTS, Math.max(POSTER_REWARD_MIN_CENTS, cents))
+      : POSTER_REWARD_MIN_CENTS;
+    return clamped / 100;
+  };
+  const posterCommissionCents = (rewardCents) => Math.round(rewardCents * 0.1);
+  const posterHoldCents = (workers, rewardCents, fee) =>
+    workers * rewardCents + Math.round((fee == null ? 1 : fee) * 100) +
+    workers * posterCommissionCents(rewardCents);
+  const posterHold = (workers, fee, reward) =>
+    posterHoldCents(workers, posterRewardCents(clampPosterReward(reward == null ? 0.10 : reward)), fee) / 100;
   // Poster tasks already posted: counter on user doc (incremented in the
   // posting transaction, so deleting a task does not reset the free
   // quota). Counter absent (old accounts) => count existing own tasks.
@@ -2180,8 +2198,12 @@
     return S.tasks.filter((t) => S.user && t.postedBy === S.user.uid).length;
   };
   const posterFee = () => posterFeeFor(posterPostedCount());
-  const posterHoldBreakdown = (workers, fee) => workers + " workers × $0.10 + " +
-    money(fee) + " platform fee + " + workers + " × $0.01 commission";
+  const posterHoldBreakdown = (workers, fee, reward) => {
+    const rewardCents = posterRewardCents(clampPosterReward(reward == null ? 0.10 : reward));
+    return workers + " workers × " + money(rewardCents / 100) + " + " +
+      money(fee) + " platform fee + " + workers + " × " +
+      money(posterCommissionCents(rewardCents) / 100) + " commission";
+  };
   const posterFeeNote = () => {
     const posted = posterPostedCount();
     return posted < FREE_FEE_TASKS
@@ -2212,8 +2234,8 @@
     const holdBox = admin
       ? '<div class="notice">Admin task — no hold, no platform fee. Reward approval par credit hoga.</div>'
       : '<div class="hold-box"><div class="row spread"><span>Total hold</span><strong id="hold-total">' +
-        money(posterHold(workers, fee)) + "</strong></div>" +
-        '<div class="small muted" id="hold-breakdown">' + posterHoldBreakdown(workers, fee) + "</div>" +
+        money(posterHold(workers, fee, d.reward)) + "</strong></div>" +
+        '<div class="small muted" id="hold-breakdown">' + posterHoldBreakdown(workers, fee, d.reward) + "</div>" +
         (isTemplateMode() ? "" : '<div class="small muted">' + posterFeeNote() + "</div>") +
         '<div class="small muted">Current balance: ' + money((S.profile || {}).mainBalance) + "</div></div>";
     const submitLabel = isTemplateMode()
@@ -2254,7 +2276,8 @@
         '<section class="sg-section">' + sgHead("Job Settings") +
           '<label class="field">Workers needed<span class="hint">1–6000</span>' +
             '<input type="number" data-draft="workerCount" min="1" max="6000" step="1" inputmode="numeric" value="' + esc(d.workerCount) + '" /></label>' +
-          '<label class="field">Workers will earn<input type="text" value="$0.10 (fixed)" readonly /></label>' +
+          '<label class="field">Workers will earn ($)<span class="hint">$0.10–$5.00 per worker</span>' +
+            '<input type="number" data-draft="reward" min="0.10" max="5" step="0.01" inputmode="decimal" value="' + esc(d.reward) + '" /></label>' +
           '<label class="field">Max Pos/Freelancer<span class="hint">1–50</span>' +
             '<input type="number" data-draft="maxPos" min="1" max="50" step="1" inputmode="numeric" value="' + esc(d.maxPos) + '" /></label>' +
           '<label class="field">Auto-approve after (days)<span class="hint">1–7 days</span>' +
@@ -2336,9 +2359,13 @@
     const autoDays = Number(d.autoApproveDays);
     if (!Number.isInteger(autoDays) || autoDays < 1 || autoDays > 7)
       throw new Error("Auto-approve 1–7 days ke darmiyan rakho.");
-    const reward = admin ? round2(d.reward) : 0.10;
+    const rewardCents = posterRewardCents(d.reward);
+    const reward = admin ? round2(d.reward) : rewardCents / 100;
     if (admin && (!(reward >= 0) || reward > 55))
       throw new Error("Reward $0–$55 ke darmiyan rakho.");
+    if (!admin && (!Number.isFinite(Number(d.reward)) ||
+        rewardCents < POSTER_REWARD_MIN_CENTS || rewardCents > POSTER_REWARD_MAX_CENTS))
+      throw new Error("Workers will earn $0.10–$5.00 ke darmiyan rakho.");
     const steps = d.taskSteps.map((s) => String(s || "").trim()).filter(Boolean).slice(0, 10);
     const proofs = d.proofs.map((p, i) => ({
       label: String(p.label || "").trim() || ("Proof " + (i + 1)),
@@ -2414,7 +2441,7 @@
           const posted = Number.isInteger(Number(data.posterTasksPosted)) && Number(data.posterTasksPosted) >= 0
             ? Number(data.posterTasksPosted) : (seedCount || 0);
           chargedFee = posterFeeFor(posted);
-          hold = posterHold(f.workerCount, chargedFee);
+          hold = posterHold(f.workerCount, chargedFee, f.reward);
           const balance = Number(data.mainBalance) || 0;
           if (balance < hold) {
             throw new Error("Balance kam hai — is task ke liye " + money(hold) +
@@ -2426,8 +2453,8 @@
           });
           tx.set(taskRef, {
             ...f, postedBy: S.user.uid, status: "active",
-            escrowHeld: round2(f.workerCount * 0.10),
-            commissionHold: round2(f.workerCount * 0.01),
+            escrowHeld: (f.workerCount * posterRewardCents(f.reward)) / 100,
+            commissionHold: (f.workerCount * posterCommissionCents(posterRewardCents(f.reward))) / 100,
             platformFee: chargedFee, approvedCount: 0, createdAt: TS(), updatedAt: TS(),
           });
           if (tplRef) tx.set(tplRef, { ...templateDoc(f, "poster"), createdAt: TS(), updatedAt: TS() });
@@ -2536,7 +2563,7 @@
       proofs: proofRequirements(task).map((p) => ({ label: p.label, type: p.type, required: true })),
       workerCount: Math.min(kind === "admin" ? 5000 : 6000,
         Math.max(1, workerCount(task) || (kind === "admin" ? 1 : 25))),
-      reward: kind === "admin" ? (Number(task.reward) || 0) : 0.10,
+      reward: kind === "admin" ? (Number(task.reward) || 0) : clampPosterReward(task.reward),
       maxPos: kind === "admin" ? 1 : (Number(task.maxPos) || 1),
       autoApproveDays: Number(task.autoApproveDays) || 7,
     };
@@ -3448,13 +3475,14 @@
     if (!S.draft) return;
     if (el.dataset && el.dataset.draft) {
       S.draft[el.dataset.draft] = el.value;
-      if (el.dataset.draft === "workerCount" && S.draft.kind === "poster") {
-        const workers = Number(el.value) || 0;
+      if ((el.dataset.draft === "workerCount" || el.dataset.draft === "reward") &&
+          S.draft.kind === "poster") {
+        const workers = Number(S.draft.workerCount) || 0;
         const total = document.getElementById("hold-total");
         const breakdown = document.getElementById("hold-breakdown");
         const fee = posterFee();
-        if (total) total.textContent = money(posterHold(workers, fee));
-        if (breakdown) breakdown.textContent = posterHoldBreakdown(workers, fee);
+        if (total) total.textContent = money(posterHold(workers, fee, S.draft.reward));
+        if (breakdown) breakdown.textContent = posterHoldBreakdown(workers, fee, S.draft.reward);
       }
       return;
     }

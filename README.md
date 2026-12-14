@@ -30,7 +30,7 @@ Shuru: 2026-12-09, Rizwan ke kehne par ("Standalone version banao").
 - Currency dollars. Minimum withdrawal $1, upgrade fee $1, referral bonus $1 (referred user upgrade kare to referrer ko, ek baar), platform fee $1.
 - Non-upgraded user tasks kar sakta hai, withdrawal par "Upgrade first" popup; admin exempt.
 - Referral commission: referred user ki task earning ka 10%.
-- Poster task: 1–6000 workers, fixed $0.10/worker, Max Pos 1–50 (default 1), auto-approve 1–7 din. Posting par full hold: count×$0.10 + platform fee + count×$0.01 max commission. **Har poster ke pehle 10 tasks par platform fee $0** (counter `users.posterTasksPosted`, posting transaction mein barhta hai — delete karne se quota reset nahi hota; counter na ho to maujooda tasks gin kar seed hota hai), 11th se $1 fee (25 workers fee ke saath = $3.75, baghair fee = $2.75). Task doc par asal `platformFee` (0 ya 1) save hota hai. Approval par commission held pool se; referrer na ho to woh hissa poster ko wapas. Reject par reward+commission held rehta hai, slot free. Close/delete par unspent refund, charged fee wapas nahi.
+- Poster task: 1–6000 workers, poster-chosen reward $0.10–$5.00/worker (default $0.10), Max Pos 1–50 (default 1), auto-approve 1–7 din. Posting par full hold: count×reward + platform fee + count×10% max commission (cents math). **Har poster ke pehle 10 tasks par platform fee $0** (counter `users.posterTasksPosted`, posting transaction mein barhta hai — delete karne se quota reset nahi hota; counter na ho to maujooda tasks gin kar seed hota hai), 11th se $1 fee (25 workers × $0.10 fee ke saath = $3.75, baghair fee = $2.75; 25 × $1 baghair fee = $27.50; 10 × $5 fee ke saath = $56.00). Task doc par asal `platformFee` (0 ya 1) save hota hai. Approval par commission held pool se; referrer na ho to woh hissa poster ko wapas. Reject par reward+commission held rehta hai, slot free. Close/delete par unspent refund, charged fee wapas nahi.
 - Admin task: reward $0–$55 admin choose kare, workers 1–5000 (default 1), Max Pos 1, koi hold/fee nahi, approval par reward credit, chosen workers approve honay par task close.
 - Manual withdrawal: admin approval ke baad 7 business days, koi timer auto-pay nahi.
 - Upgrade sirf ek baar: charge se pehle live record check, already upgraded par fee nahi katni (double-charge bug 2026-12-08 fix hua tha, yahan bhi wahi guard).
@@ -141,8 +141,8 @@ Banaya gaya:
 - **Poster:** Tasks tab se "+ Post a Task" (SproutGigs-style form: Title,
   Detail, Category App Sign Up/Other, steps section Step 1 + Add Step 10
   tak, required proofs Screenshot/Text, Job Settings workers 25–5000,
-  fixed $0.10 read-only, Max Pos 1–50 default 1, auto-approve 1–7 din,
-  live hold total workers×$0.10 + $1 fee + workers×$0.01 — 25 workers =
+  reward $0.10–$5.00 editable, Max Pos 1–50 default 1, auto-approve 1–7 din,
+  live hold total workers×reward + fee + workers×10% commission — 25 workers × $0.10 fee ke saath =
   $3.75 — balance kam ho to posting refuse, kuch write nahi hota),
   "Also save this job as a template" tick. My Jobs (status chips All
   Jobs/Running/Finished/Closed early-Hidden + category chips + search +
@@ -176,8 +176,8 @@ Banaya gaya:
   `FIREBASE_SERVICE_ACCOUNT_JSON` env se; na ho to saaf 503, baaki app
   chalti hai; ID token verify + live documents re-read + transaction,
   kabhi do bar pay nahi):
-  - `POST /api/poster-settle` — poster approve: worker ko $0.10 held
-    escrow se, referrer ko $0.01 held commission pool se (referrer na ho
+  - `POST /api/poster-settle` — poster approve: worker ko task reward held
+    escrow se, referrer ko 10% held commission pool se (referrer na ho
     to poster ko wapas), workers pure honay par task finished + leftover
     refund. Reject: paisay held rehte hain, slot free.
   - `POST /api/upgrade-bonus-settle` — upgrade ke baad client call karta
