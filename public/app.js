@@ -440,8 +440,11 @@
     const steps = taskSteps(t);
     const maxPos = Number(t.maxPos) || 1;
     const taken = positionsTaken(t.id);
-    return '<article class="card task-card" data-action="open-task" data-id="' + esc(t.id) + '">' +
-      '<div class="row spread"><strong>' + esc(t.title || "Task") + '</strong>' +
+    const maxed = taken >= maxPos;
+    return '<article class="card task-card" data-action="open-task" data-id="' + esc(t.id) +
+      '" role="button" tabindex="0" aria-label="' + esc((t.title || "Task") + " — submit proof") + '">' +
+      '<div class="row spread" style="align-items:flex-start"><h3 class="task-title">' +
+      esc(t.title || "Task") + '</h3>' +
       '<span class="reward">+' + money(t.reward) + "</span></div>" +
       (t.description ? '<p class="muted small" style="margin:6px 0">' + esc(t.description) + "</p>" : "") +
       '<div class="row wrap" style="margin-top:6px">' +
@@ -452,6 +455,9 @@
       (steps.length
         ? '<ol class="steps small">' + steps.map((s) => "<li>" + esc(s) + "</li>").join("") + "</ol>"
         : "") +
+      '<div class="task-open-hint">' +
+        (maxed ? "Positions puri ho chuki hain (" + maxPos + ")" : "Tap karo — proof submit karo ›") +
+      "</div>" +
       "</article>";
   }
 
@@ -2394,6 +2400,13 @@
   }
 
   // ----------------------------------------------------------------- events
+  document.addEventListener("keydown", (ev) => {
+    if ((ev.key === "Enter" || ev.key === " ") && ev.target.classList &&
+        ev.target.classList.contains("task-card")) {
+      ev.preventDefault();
+      ev.target.click();
+    }
+  });
   document.addEventListener("click", async (ev) => {
     const el = ev.target.closest("[data-action]");
     // Close menu on outside click.
@@ -2441,6 +2454,13 @@
       return render();
     }
     if (action === "open-task") {
+      const task = S.tasks.find((t) => t.id === el.dataset.id);
+      if (!task) return;
+      const maxPos = Number(task.maxPos) || 1;
+      if (positionsTaken(task.id) >= maxPos) {
+        toast("Is task par tumhari positions puri ho chuki hain (" + maxPos + ").");
+        return;
+      }
       S.sheet = { type: "proof", taskId: el.dataset.id };
       return render();
     }

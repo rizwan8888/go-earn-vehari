@@ -159,6 +159,15 @@ html[data-theme="dark"] .error { background: #450a0a; color: #fca5a5; }
 
 /* Task cards + lists */
 .task-card { cursor: pointer; }
+.task-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.task-title {
+  margin: 0; font-size: 17px; font-weight: 800; line-height: 1.35;
+  flex: 1; min-width: 0; overflow-wrap: anywhere;
+}
+.task-open-hint {
+  margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border);
+  color: var(--accent-strong); font-size: 14px; font-weight: 700;
+}
 .reward { font-weight: 800; color: var(--accent-strong); white-space: nowrap; }
 .steps { margin: 10px 0 0; padding-left: 22px; }
 .steps li { margin: 4px 0; }
