@@ -1711,6 +1711,17 @@
   const referralUpgraded = (r) =>
     r.referredUpgradeStatus === true || String(r.status).toLowerCase() === "credited";
 
+  // Referral email masked dikhta hai (ro***@gmail.com) — search phir bhi
+  // pooray email par chalta hai, sirf display mask hai.
+  const maskEmail = (email) => {
+    const e = String(email || "").trim();
+    const at = e.lastIndexOf("@");
+    if (at <= 0) return e ? "***" : "";
+    const local = e.slice(0, at);
+    const domain = e.slice(at + 1);
+    const head = local.slice(0, Math.min(2, local.length));
+    return head + "***@" + domain;
+  };
   function teamListHtml() {
     const q = S.teamSearch.trim().toLowerCase();
     const shown = signupReferrals().filter((r) => {
@@ -1726,7 +1737,7 @@
     return shown.map((r) =>
       '<article class="card"><div class="row spread"><strong>' + esc(r.referredName || "Member") + "</strong>" +
       (referralUpgraded(r) ? '<span class="badge upgraded">★ Upgraded</span>' : statusPill(r.status)) + "</div>" +
-      '<div class="small" style="word-break:break-all">' + esc(r.referredEmail || "") + "</div>" +
+      '<div class="small" style="word-break:break-all">' + esc(maskEmail(r.referredEmail)) + "</div>" +
       '<div class="small muted">Bonus ' + money(r.reward) + " · " + esc(fmtDate(r.createdAt)) + "</div></article>"
     ).join("");
   }
