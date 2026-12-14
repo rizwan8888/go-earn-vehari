@@ -309,3 +309,12 @@ a.btn { display: inline-block; text-decoration: none; }
   background: var(--surface-2); color: var(--text);
 }
 .proof-item textarea { margin-top: 0; }
+
+/* SproutGigs-style poster Post Task page */
+.sg-post .sg-section:first-child { margin-top: 4px; }
+.sg-post label.field { margin: 10px 0; }
+.sg-num {
+  flex: none; min-width: 22px; text-align: right;
+  font-size: 15px; font-weight: 700; color: var(--accent-strong);
+}
+.sg-add { margin-top: 4px; }
