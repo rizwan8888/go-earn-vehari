@@ -15,7 +15,7 @@ Shuru: 2026-12-09, Rizwan ke kehne par ("Standalone version banao").
 ## Firestore data model (maujooda, rules published hain)
 
 - `users/{uid}`: createdAt, email, fcmToken, isAdmin, isEmployee, mainBalance, name, referralCode, referredBy, upgradeStatus
-- `tasks/{id}`: title, description, image, reward, status, postedBy ("" = admin task), category ("app-signup" | "other", missing = other), taskSteps[], proof requirements (Proof 1..n, type screenshot/text), workerCount, maxPos, autoApproveDays, commissionHold / escrow fields (poster tasks)
+- `tasks/{id}`: title, description, image, reward, status, postedBy ("" = admin task), category ("sign-up" | "app-install" | "cashback" | "social-media" | "other"; purana "app-signup" = Sign Up, missing/unknown = other), taskSteps[], proof requirements (Proof 1..n, type screenshot/text), workerCount, maxPos, autoApproveDays, commissionHold / escrow fields (poster tasks)
 - `task_submissions/{id}`: screenshotUrl, text proof, status (pending/approved/rejected), taskId, uid
 - `deposits/{id}`: amount, method, screenshotUrl/reference, status, uid
 - `withdraws/{id}`: account, amount, method, status, uid
@@ -42,7 +42,7 @@ Shuru: 2026-12-09, Rizwan ke kehne par ("Standalone version banao").
 - Firebase Auth: Email/Password sign up + login, forgot password (Google sign-in baad mein, domain authorize karna hoga)
 - Sign-up par users document + referral code generate, ?ref= code prefill, referral record server se (fbRecordReferral jaisa endpoint)
 - Home: balance card, stats (Tasks done / Pending / Referrals — Referrals tap se Team), Upgrade card, Today's tasks, Notifications
-- Tasks: list, category filter chips (All / App Sign Up / Other, counts), task card (reward, workers/slots, category badge, steps), proof submit sheet (screenshot upload + text proof, proof requirements ke mutabiq), My submissions status filter (All/Pending/Approved/Rejected)
+- Tasks: list, category filter chips (All / Sign Up / App Install / Cashback / Social Media / Other, counts), task card (reward, workers/slots, category badge, steps), proof submit sheet (screenshot upload + text proof, proof requirements ke mutabiq), My submissions status filter (All/Pending/Approved/Rejected)
 - Wallet: balance, manual deposit request (Easypaisa/Binance USDT + screenshot/reference), withdrawal request (upgrade gate + popup), upgrade $1 from balance, deposit/withdraw history
 - Team: referral code + link share/copy, My referrals list (upgrade filter + search, email pura dikhe)
 - 3-dot menu: tabs, Upgrade (green ✓ upgraded par), Settings (dark mode), Log out
@@ -85,7 +85,7 @@ Banaya gaya:
 - Home: balance card, stats (Tasks done / Pending / Referrals — Referrals tap
   se Team), Upgrade card (★ Upgraded + records, warna upgrade button),
   Today's tasks, Notifications (apni wali tap par read).
-- Tasks: live list, category chips All/App Sign Up/Other counts ke saath
+- Tasks: live list, category chips All/Sign Up/App Install/Cashback/Social Media/Other counts ke saath
   (missing category = Other), task card (reward, workers/slots, category
   badge, numbered steps, apni positions x/y), proof sheet (screenshot
   compress karke data URL `screenshotUrl` mein, text proof, proof

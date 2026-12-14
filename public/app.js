@@ -151,7 +151,35 @@
   const isDark = () => document.documentElement.dataset.theme === "dark";
 
   // ------------------------------------------------------------- task utils
-  const taskCategory = (t) => (t.category === "app-signup" ? "app-signup" : "other");
+  const CATEGORIES = [
+    ["sign-up", "Sign Up"], ["app-install", "App Install"], ["cashback", "Cashback"],
+    ["social-media", "Social Media"], ["other", "Other"],
+  ];
+  const CATEGORY_ALIASES = {
+    "app-signup": "sign-up", "app signup": "sign-up", "sign up": "sign-up",
+    "signup": "sign-up", "sign-up": "sign-up",
+    "app install": "app-install", "app-install": "app-install",
+    "cashback": "cashback",
+    "social media": "social-media", "social-media": "social-media",
+    "other": "other",
+  };
+  const normalizeCategory = (c) =>
+    CATEGORY_ALIASES[String(c || "").trim().toLowerCase()] || "other";
+  const taskCategory = (t) => normalizeCategory(t && t.category);
+  const categoryLabel = (c) => {
+    const f = CATEGORIES.find(([v]) => v === normalizeCategory(c));
+    return f ? f[1] : "Other";
+  };
+  const categoryOptionsHtml = (sel) => CATEGORIES.map(([v, l]) =>
+    '<option value="' + v + '"' + (normalizeCategory(sel) === v ? " selected" : "") + ">" + l + "</option>"
+  ).join("");
+  const categoryChipsHtml = (kind, list, current) => {
+    const cc = { all: list.length };
+    CATEGORIES.forEach(([v]) => { cc[v] = 0; });
+    list.forEach((t) => { cc[taskCategory(t)]++; });
+    return chipsHtml(kind,
+      [["all", "All", cc.all]].concat(CATEGORIES.map(([v, l]) => [v, l, cc[v]])), current);
+  };
   const CLOSED_STATUSES = ["closed", "finished", "completed", "hidden", "paused", "deleted", "blocked", "declined"];
   const isLiveTask = (t) =>
     t.active !== false && !CLOSED_STATUSES.includes(String(t.status || "active").toLowerCase());
@@ -448,7 +476,7 @@
       '<span class="reward">+' + money(t.reward) + "</span></div>" +
       (t.description ? '<p class="muted small" style="margin:6px 0">' + esc(t.description) + "</p>" : "") +
       '<div class="row wrap" style="margin-top:6px">' +
-        '<span class="badge">' + (taskCategory(t) === "app-signup" ? "App Sign Up" : "Other") + "</span>" +
+        '<span class="badge">' + categoryLabel(taskCategory(t)) + "</span>" +
         (slotsText(t) ? '<span class="small muted">' + esc(slotsText(t)) + "</span>" : "") +
         (taken > 0 ? '<span class="small muted">Your positions: ' + taken + "/" + maxPos + "</span>" : "") +
       "</div>" +
@@ -523,11 +551,6 @@
 
   function tasksView() {
     const live = liveTasks();
-    const counts = {
-      all: live.length,
-      "app-signup": live.filter((t) => taskCategory(t) === "app-signup").length,
-      other: live.filter((t) => taskCategory(t) === "other").length,
-    };
     const shown = live.filter((t) => S.categoryFilter === "all" || taskCategory(t) === S.categoryFilter);
     const subCounts = { all: S.mySubmissions.length, pending: 0, approved: 0, rejected: 0 };
     S.mySubmissions.forEach((s) => {
@@ -554,11 +577,7 @@
         '<button class="btn secondary" data-action="open-templates" data-context="poster">My Templates</button>' +
         '<button class="btn ghost" data-action="open-poster-review">Review submissions</button>' +
       "</section>" +
-      "<section>" + chipsHtml("category", [
-        ["all", "All", counts.all],
-        ["app-signup", "App Sign Up", counts["app-signup"]],
-        ["other", "Other", counts.other],
-      ], S.categoryFilter) + "</section>" +
+      "<section>" + categoryChipsHtml("category", live, S.categoryFilter) + "</section>" +
       adsenseHtml() +
       '<section class="list">' +
         (shown.length ? shown.map(taskCardHtml).join("") : '<div class="card empty">Is category mein koi live task nahi.</div>') +
@@ -1273,7 +1292,6 @@
   const isAdminUser = () => !!(S.profile && S.profile.isAdmin);
   const isEmployeeUser = () => !!(S.profile && S.profile.isEmployee);
   const isStaffUser = () => isAdminUser() || isEmployeeUser();
-  const categoryLabel = (c) => (c === "app-signup" ? "App Sign Up" : "Other");
   const categoryBadge = (t) => '<span class="badge">' + categoryLabel(taskCategory(t)) + "</span>";
 
   async function apiPost(path, body) {
@@ -1682,8 +1700,7 @@
         "</section>" +
         '<section class="sg-section">' + sgHead("Category") +
           '<label class="field">Category<select data-draft="category">' +
-            '<option value="other"' + (d.category === "other" ? " selected" : "") + ">Other</option>" +
-            '<option value="app-signup"' + (d.category === "app-signup" ? " selected" : "") + ">App Sign Up</option></select></label>" +
+            categoryOptionsHtml(d.category) + "</select></label>" +
         "</section>" +
         '<section class="sg-section">' + sgHead("What steps should workers follow to complete your task?") + sgSteps +
           (d.taskSteps.length < 10
@@ -1733,8 +1750,7 @@
       "</section>" +
       '<section class="sg-section">' + sgHead("Category") +
         '<label class="field">Category<select data-draft="category">' +
-          '<option value="other"' + (d.category === "other" ? " selected" : "") + ">Other</option>" +
-          '<option value="app-signup"' + (d.category === "app-signup" ? " selected" : "") + ">App Sign Up</option></select></label>" +
+          categoryOptionsHtml(d.category) + "</select></label>" +
       "</section>" +
       '<section class="sg-section">' + sgHead("What steps should workers follow to complete your task?") + sgSteps +
         (d.taskSteps.length < 10
@@ -1790,7 +1806,7 @@
     if (!proofs.length) throw new Error("Kam az kam ek required proof rakho.");
     return {
       title, description: String(d.description || "").trim(),
-      category: d.category === "app-signup" ? "app-signup" : "other",
+      category: normalizeCategory(d.category),
       taskSteps: steps, proofs, workerCount: workers, reward, maxPos,
       autoApproveDays: autoDays,
     };
@@ -1936,11 +1952,6 @@
     const base = jobsBase(kind);
     const gc = { all: base.length, running: 0, finished: 0, closed: 0 };
     base.forEach((t) => { gc[jobGroup(t)]++; });
-    const cc = {
-      all: base.length,
-      "app-signup": base.filter((t) => taskCategory(t) === "app-signup").length,
-      other: base.filter((t) => taskCategory(t) === "other").length,
-    };
     return '<section class="list">' +
       (kind === "poster"
         ? '<button class="btn secondary block" data-action="open-poster-review">Submissions for your tasks (' +
@@ -1950,9 +1961,7 @@
         ["all", "All Jobs", gc.all], ["running", "Running", gc.running],
         ["finished", "Finished", gc.finished], ["closed", "Closed early/Hidden", gc.closed],
       ], S.jobStatusFilter) +
-      chipsHtml("job-category", [
-        ["all", "All", cc.all], ["app-signup", "App Sign Up", cc["app-signup"]], ["other", "Other", cc.other],
-      ], S.jobCategoryFilter) +
+      categoryChipsHtml("job-category", base, S.jobCategoryFilter) +
       '<div class="row"><input type="search" id="job-search" placeholder="Job title search karo" value="' +
         esc(S.jobSearch) + '" style="flex:1" />' +
       '<select id="job-sort" style="width:auto"><option value="newest"' +
