@@ -1594,7 +1594,7 @@
       title: "", description: "", category: "other",
       taskSteps: [""], proofs: [{ label: "Proof 1", type: "screenshot" }],
       workerCount: kind === "admin" ? 1 : 25,
-      reward: 0.10, maxPos: 1, autoApproveDays: 7, saveTemplate: false,
+      reward: kind === "admin" ? "" : 0.10, maxPos: 1, autoApproveDays: 7, saveTemplate: false,
     };
   }
   function draftFromSource(mode, kind, src) {
@@ -1711,34 +1711,52 @@
           '<button class="btn" data-action="submit-post-form" style="flex:1" ' + (S.busy ? "disabled" : "") + ">" +
           submitLabel + "</button></div></section>";
     }
-    return '<section class="card">' +
-      '<label class="field">Title<input type="text" data-draft="title" value="' + esc(d.title) + '" placeholder="Task title" /></label>' +
-      '<label class="field">Detail<textarea data-draft="description" placeholder="Task detail">' + esc(d.description) + "</textarea></label>" +
-      '<label class="field">Category<select data-draft="category">' +
-        '<option value="other"' + (d.category === "other" ? " selected" : "") + ">Other</option>" +
-        '<option value="app-signup"' + (d.category === "app-signup" ? " selected" : "") + ">App Sign Up</option></select></label>" +
-      '<h3 class="form-h">What steps should workers follow to complete your task?</h3>' + steps +
-      (d.taskSteps.length < 10
-        ? '<button type="button" class="btn secondary small-btn" data-action="add-step">+ Add Step</button>' : "") +
-      '<h3 class="form-h">Required proof the job was completed</h3>' + proofs +
-      '<button type="button" class="btn secondary small-btn" data-action="add-proof">+ Add Proof</button>' +
-      '<h3 class="form-h">Job Settings</h3>' +
-      '<label class="field">Workers needed<span class="hint">' + (admin ? "1–5000" : "25–5000") + "</span>" +
-        '<input type="number" data-draft="workerCount" min="' + (admin ? 1 : 25) + '" max="5000" step="1" inputmode="numeric" value="' + esc(d.workerCount) + '" /></label>' +
-      (admin
-        ? '<label class="field">Workers will earn ($)<span class="hint">$0–$55</span>' +
-          '<input type="number" data-draft="reward" min="0" max="55" step="0.01" inputmode="decimal" value="' + esc(d.reward) + '" /></label>' +
-          '<label class="field">Max Pos/Freelancer<input type="number" value="1" readonly /></label>'
-        : '<label class="field">Workers will earn<input type="text" value="$0.10 (fixed)" readonly /></label>' +
-          '<label class="field">Max Pos/Freelancer<span class="hint">1–50</span>' +
-          '<input type="number" data-draft="maxPos" min="1" max="50" step="1" inputmode="numeric" value="' + esc(d.maxPos) + '" /></label>') +
-      '<label class="field">Auto-approve after (days)<span class="hint">1–7 days</span>' +
-        '<input type="number" data-draft="autoApproveDays" min="1" max="7" step="1" inputmode="numeric" value="' + esc(d.autoApproveDays) + '" /></label>' +
-      holdBox +
-      (!isTemplateMode()
-        ? '<label class="check-row"><input type="checkbox" data-draft-check="saveTemplate"' +
-          (d.saveTemplate ? " checked" : "") + " /> Also save this job as a template</label>"
-        : "") +
+    // SproutGigs-style Admin Post Task page (restyle only — same
+    // fields, data-draft attributes, actions and posting logic).
+    const sgSteps = d.taskSteps.map((s, i) =>
+      '<div class="step-row"><span class="sg-num">' + (i + 1) + '.</span>' +
+      '<input type="text" data-draft-step="' + i + '" value="' + esc(s) + '" placeholder="Step ' + (i + 1) + '" />' +
+      (i > 0 ? '<button type="button" class="btn ghost small-btn" data-action="remove-step" data-index="' + i + '">✕</button>' : "") +
+      "</div>").join("");
+    const sgProofs = d.proofs.map((p, i) =>
+      '<div class="proof-row"><span class="sg-num">' + (i + 1) + '.</span>' +
+      '<input type="text" data-draft-proof-label="' + i + '" value="' + esc(p.label) + '" placeholder="Proof ' + (i + 1) + ' label" />' +
+      '<select data-draft-proof-type="' + i + '">' +
+        '<option value="screenshot"' + (p.type === "screenshot" ? " selected" : "") + ">Screenshot</option>" +
+        '<option value="text"' + (p.type === "text" ? " selected" : "") + ">Text</option></select>" +
+      (i > 0 ? '<button type="button" class="btn ghost small-btn" data-action="remove-proof" data-index="' + i + '">✕</button>' : "") +
+      "</div>").join("");
+    return '<section class="card sg-post">' +
+      '<section class="sg-section">' + sgHead("Job title and detail") +
+        '<label class="field">Title<input type="text" data-draft="title" value="' + esc(d.title) + '" placeholder="Task title" /></label>' +
+        '<label class="field">Detail<textarea data-draft="description" placeholder="Task detail">' + esc(d.description) + "</textarea></label>" +
+      "</section>" +
+      '<section class="sg-section">' + sgHead("Category") +
+        '<label class="field">Category<select data-draft="category">' +
+          '<option value="other"' + (d.category === "other" ? " selected" : "") + ">Other</option>" +
+          '<option value="app-signup"' + (d.category === "app-signup" ? " selected" : "") + ">App Sign Up</option></select></label>" +
+      "</section>" +
+      '<section class="sg-section">' + sgHead("What steps should workers follow to complete your task?") + sgSteps +
+        (d.taskSteps.length < 10
+          ? '<button type="button" class="btn secondary small-btn sg-add" data-action="add-step">+ Add Step</button>' : "") +
+      "</section>" +
+      '<section class="sg-section">' + sgHead("Required proof that task was finished?") + sgProofs +
+        '<button type="button" class="btn secondary small-btn sg-add" data-action="add-proof">+ Add Proof</button>' +
+      "</section>" +
+      '<section class="sg-section">' + sgHead("Job Settings") +
+        '<label class="field">Workers needed<span class="hint">1–5000</span>' +
+          '<input type="number" data-draft="workerCount" min="1" max="5000" step="1" inputmode="numeric" value="' + esc(d.workerCount) + '" /></label>' +
+        '<label class="field">Workers will earn ($)<span class="hint">$0–$55</span>' +
+          '<input type="number" data-draft="reward" min="0" max="55" step="0.01" inputmode="decimal" placeholder="10" value="' + esc(d.reward) + '" /></label>' +
+        '<label class="field">Max Pos/Freelancer<input type="number" value="1" readonly /></label>' +
+        '<label class="field">Auto-approve after (days)<span class="hint">1–7 days</span>' +
+          '<input type="number" data-draft="autoApproveDays" min="1" max="7" step="1" inputmode="numeric" value="' + esc(d.autoApproveDays) + '" /></label>' +
+        holdBox +
+        (!isTemplateMode()
+          ? '<label class="check-row"><input type="checkbox" data-draft-check="saveTemplate"' +
+            (d.saveTemplate ? " checked" : "") + " /> Also save this job as a template</label>"
+          : "") +
+      "</section>" +
       '<div class="row" style="margin-top:16px">' +
         '<button class="btn ghost" data-action="form-cancel" style="flex:1">CANCEL</button>' +
         '<button class="btn" data-action="submit-post-form" style="flex:1" ' + (S.busy ? "disabled" : "") + ">" +
