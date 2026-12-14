@@ -60,6 +60,7 @@
     menuOpen: false,
     sheet: null,         // { type: 'proof'|'deposit'|'withdraw'|'upgrade-first', taskId? }
     categoryFilter: "all",
+    storeCategory: "all",
     submissionFilter: "all",
     teamFilter: "all",   // all | upgraded | not-upgraded
     teamSearch: "",
@@ -502,6 +503,7 @@
           '<div class="num">' + signupReferrals().length + '</div><div class="lbl">Referrals</div></button></div>' +
       "</section>" +
       upgradeCardHtml() +
+      storeEntryCardHtml() +
       adsenseHtml() +
       '<section><div class="row spread"><h2 style="margin:0">Today\'s tasks</h2>' +
         '<button class="link" data-action="go" data-tab="tasks">See all</button></div>' +
@@ -751,6 +753,42 @@
       earningsCardHtml("Cashback Earnings", zero3, 0, 0);
   }
 
+
+  // Store page (sirf page/design — abhi koi product, khareedari ya cashback
+  // credit nahi; products aane par yahi page aage barhega).
+  function storeEntryCardHtml() {
+    return '<button type="button" class="card store-entry" data-action="open-store">' +
+      '<span class="store-entry-ico">\u{1F6CD}</span>' +
+      '<span class="store-entry-text"><strong>Store</strong>' +
+      '<span class="small muted">Shopping par cashback — jald aa raha hai</span></span>' +
+      '<span class="badge">Coming soon</span><span class="store-entry-chev">›</span></button>';
+  }
+  function storeView() {
+    const cats = [
+      ["all", "All"], ["mobile", "Mobile"], ["fashion", "Fashion"],
+      ["home", "Home"], ["electronics", "Electronics"],
+    ];
+    return (
+      '<section class="card store-banner"><h2>\u{1F6CD} Store — Cashback</h2>' +
+        '<p class="small" style="margin:0">Yahan shopping karne par tumhein <strong>cashback</strong> milega — ' +
+        "khareedari ki raqam ka kuch hissa wapas tumhare balance mein. " +
+        "Products abhi lagaye ja rahe hain, store jald khulega.</p></section>" +
+      '<section class="card"><div class="earn-grid">' +
+        '<div><div class="earn-head">Cashback earned</div>' +
+          '<div class="store-amt">' + money2(0) + "</div></div>" +
+        '<div><div class="earn-head">Pending</div>' +
+          '<div class="store-amt">' + money2(0) + "</div></div>" +
+      "</div></section>" +
+      "<section>" + chipsHtml("store", cats, S.storeCategory) + "</section>" +
+      '<section class="store-grid">' +
+        '<div class="card empty store-empty"><div class="store-empty-ico">\u{1F6CD}</div>' +
+        "<strong>Products coming soon</strong>" +
+        '<p class="small muted" style="margin:6px 0 0">Abhi koi product nahi hai. ' +
+        "Jab products aayen ge, woh yahan nazar aayen ge aur har khareedari par cashback milega.</p></div>" +
+      "</section>"
+    );
+  }
+
   function walletView() {
     const p = S.profile || {};
     return (
@@ -762,6 +800,7 @@
         '<button class="btn secondary" data-action="open-sheet" data-sheet="withdraw" style="flex:1">Withdraw</button>' +
       "</section>" +
       earningsBreakdownHtml() +
+      storeEntryCardHtml() +
       autoDepositHtml() +
       usdtDepositHtml() +
       upgradeCardHtml() +
@@ -1499,6 +1538,7 @@
     if (name === "my-jobs") return pageHeadHtml(S.jobsKind === "admin" ? "My Jobs (Admin)" : "My Jobs") + jobsHtml(S.jobsKind);
     if (name === "templates") return pageHeadHtml("My Job Templates") + templatesHtml();
     if (name === "poster-review") return pageHeadHtml("Submissions for your tasks") + posterReviewHtml();
+    if (name === "store") return pageHeadHtml("Store") + storeView();
     return homeView();
   }
   function resetJobFilters() {
@@ -2387,6 +2427,7 @@
     if (action === "chip") {
       const { kind, value } = el.dataset;
       if (kind === "category") S.categoryFilter = value;
+      if (kind === "store") S.storeCategory = value;
       if (kind === "submission") S.submissionFilter = value;
       if (kind === "team") S.teamFilter = value;
       if (kind === "job-status") S.jobStatusFilter = value;
@@ -2456,6 +2497,7 @@
     if (action === "usdt-verify-deposit") return usdtVerifyDeposit();
     // ---- Phase 2 actions ----
     if (action === "page-back") { S.page = null; return render(); }
+    if (action === "open-store") { S.page = { name: "store" }; S.menuOpen = false; return render(); }
     if (action === "open-post") {
       const kind = el.dataset.kind === "admin" ? "admin" : "poster";
       return openPostForm(kind === "admin" ? "post-admin" : "post-poster", kind);

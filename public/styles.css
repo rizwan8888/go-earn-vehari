@@ -257,3 +257,21 @@ html[data-theme="dark"] .warn { background: #451a03; color: #fcd34d; }
 .adsense-slot { min-height: 0; }
 .adsense-slot ins { display: block; }
 a.btn { display: inline-block; text-decoration: none; }
+
+/* Store page (cashback, coming soon — sirf design) */
+.store-entry {
+  display: flex; align-items: center; gap: 12px; width: 100%;
+  text-align: left; cursor: pointer; color: var(--text);
+  font: inherit;
+}
+.store-entry-ico { font-size: 28px; line-height: 1; }
+.store-entry-text { display: flex; flex-direction: column; gap: 2px; flex: 1; }
+.store-entry-chev { font-size: 22px; color: var(--muted); }
+.store-banner {
+  background: linear-gradient(135deg, var(--accent) 0%, var(--accent-strong) 100%);
+  color: var(--on-accent); border: 0;
+}
+.store-amt { font-size: 22px; font-weight: 800; color: var(--green); }
+.store-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.store-empty { grid-column: 1 / -1; text-align: center; padding: 28px 16px; }
+.store-empty-ico { font-size: 40px; line-height: 1; margin-bottom: 10px; }
