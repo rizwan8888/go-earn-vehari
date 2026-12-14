@@ -703,6 +703,54 @@
     }).join("");
   }
 
+  // SproutGigs-style earnings breakdown (display only — koi money logic nahi).
+  // Tasks Earnings asal submissions se; Cashback ka abhi koi source nahi,
+  // is liye woh card $0.00 dikhata hai (SproutGigs ke Gigs card ki tarah).
+  const money2 = (n) => "$" + (Number(n) || 0).toFixed(2);
+  function earningsCardHtml(title, last3, currentEarned, currentPending) {
+    const row = (label, amount) =>
+      '<div class="row spread earn-row"><span>' + esc(label) +
+      '</span><span class="earn-amt">' + money2(amount) + "</span></div>";
+    return '<section class="card"><h2>' + esc(title) + "</h2>" +
+      '<div class="earn-grid">' +
+        '<div><div class="earn-head">Last 3 Months</div>' +
+          last3.map((m) => row(m.label, m.amount)).join("") +
+        "</div>" +
+        '<div><div class="earn-head">Current Month</div>' +
+          row("Earned", currentEarned) + row("Pending", currentPending) +
+        "</div>" +
+      "</div></section>";
+  }
+  function earningsBreakdownHtml() {
+    const now = new Date();
+    const monthKey = (d) => d.getFullYear() * 12 + d.getMonth();
+    const monthLabel = (d) => d.toLocaleDateString("en-GB", { month: "short" });
+    const last3 = [3, 2, 1].map((back) => {
+      const d = new Date(now.getFullYear(), now.getMonth() - back, 1);
+      return { key: monthKey(d), label: monthLabel(d), amount: 0 };
+    });
+    const currentKey = monthKey(now);
+    let currentEarned = 0;
+    let currentPending = 0;
+    (S.mySubmissions || []).forEach((s) => {
+      const reward = Number(s.reward) || 0;
+      if (!(reward > 0)) return;
+      const status = String(s.status || "").toLowerCase();
+      const t = tsValue(s.createdAt);
+      if (status === "pending") { currentPending += reward; return; }
+      if (status !== "approved" || !t) return; // bina date wali monthly bucket mein nahi
+      const key = monthKey(new Date(t));
+      if (key === currentKey) currentEarned += reward;
+      else {
+        const bucket = last3.find((m) => m.key === key);
+        if (bucket) bucket.amount += reward;
+      }
+    });
+    const zero3 = last3.map((m) => ({ label: m.label, amount: 0 }));
+    return earningsCardHtml("Tasks Earnings", last3, currentEarned, currentPending) +
+      earningsCardHtml("Cashback Earnings", zero3, 0, 0);
+  }
+
   function walletView() {
     const p = S.profile || {};
     return (
@@ -713,6 +761,7 @@
         '<button class="btn" data-action="open-sheet" data-sheet="deposit" style="flex:1">Manual Deposit</button>' +
         '<button class="btn secondary" data-action="open-sheet" data-sheet="withdraw" style="flex:1">Withdraw</button>' +
       "</section>" +
+      earningsBreakdownHtml() +
       autoDepositHtml() +
       usdtDepositHtml() +
       upgradeCardHtml() +

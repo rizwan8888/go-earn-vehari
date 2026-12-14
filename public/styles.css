@@ -101,6 +101,10 @@ body {
 .stat button { all: unset; cursor: pointer; display: block; width: 100%; }
 .stat .num { font-size: 24px; font-weight: 800; }
 .stat .lbl { font-size: 13px; color: var(--muted); margin-top: 2px; }
+.earn-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.earn-head { font-weight: 700; margin-bottom: 6px; }
+.earn-row { padding: 3px 0; font-size: 14px; }
+.earn-amt { font-weight: 700; color: var(--green); white-space: nowrap; }
 
 /* Badges, pills, chips */
 .badge {
