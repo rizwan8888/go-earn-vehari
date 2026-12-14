@@ -613,10 +613,7 @@
         '<ol class="sg-list">' + expected.map((s) => "<li>" + esc(s) + "</li>").join("") + "</ol></section>" +
       '<section class="sg-section">' + sgHead("Required proof that task was finished?") +
         '<ol class="sg-list">' + requiredList.map((s) => "<li>" + s + "</li>").join("") + "</ol></section>" +
-      '<section class="sg-section">' + sgHead("Submit your proofs below") + fields +
-        '<div class="proof-item"><p class="proof-item-head">Comment (optional)</p>' +
-        '<p class="hint">Agar kuch batana ho to yahan likho. Password kabhi mat bhejna.</p>' +
-        '<textarea id="proof-comment" placeholder="Optional comment"></textarea></div></section>' +
+      '<section class="sg-section">' + sgHead("Submit your proofs below") + fields + "</section>" +
       '<div class="row" style="margin-top:16px">' +
         '<button class="btn ghost" data-action="close-sheet" style="flex:1">CANCEL</button>' +
         '<button class="btn" data-action="submit-proof" data-id="' + esc(task.id) + '" style="flex:1;background:var(--green);color:#fff" ' +
@@ -668,7 +665,6 @@
       }
       return { value: ((document.getElementById("proof-text-" + i) || {}).value || "").trim() };
     });
-    const comment = ((document.getElementById("proof-comment") || {}).value || "").trim().slice(0, 1000);
     S.busy = true; render();
     try {
       for (let i = 0; i < reqs.length; i++) {
@@ -693,7 +689,6 @@
         workerEmail: (S.profile && S.profile.email) || S.user.email || "",
         screenshotUrl,
         textProof: textParts.join("\n"),
-        comment,
         status: "pending",
         createdAt: TS(),
       });
