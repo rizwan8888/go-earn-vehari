@@ -2128,7 +2128,7 @@
   // --------------------------------------------------------- post form
   function blankDraft(mode, kind) {
     return {
-      mode, kind, templateId: "",
+      mode, kind, templateId: "", taskId: "",
       title: "", description: "", category: "other",
       taskSteps: [""], proofs: [{ label: "Proof 1", type: "screenshot" }],
       workerCount: kind === "admin" ? 1 : 25,
@@ -2145,7 +2145,7 @@
     d.taskSteps = steps.length ? steps.slice(0, 10) : [""];
     const proofs = proofRequirements(src);
     d.proofs = proofs.length
-      ? proofs.map((p) => ({ label: p.label, type: p.type }))
+      ? proofs.map((p) => ({ label: p.label, type: p.type, required: p.required !== false }))
       : [{ label: "Proof 1", type: "screenshot" }];
     d.workerCount = Math.min(kind === "admin" ? 5000 : 6000,
       Math.max(1, workerCount(src) || d.workerCount));
@@ -2160,14 +2160,22 @@
     S.page = { name: "post-form" };
     render();
   }
+  function openEditJob(task) {
+    S.draft = draftFromSource("edit-poster", "poster", task);
+    S.draft.taskId = task.id;
+    S.page = { name: "post-form" };
+    render();
+  }
   function formTitle() {
     const d = S.draft || {};
     if (d.mode === "template-create-poster" || d.mode === "template-create-admin") return "New Template";
     if (d.mode === "template-edit") return "Edit Template";
     if (d.mode === "repost-poster" || d.mode === "repost-admin") return "Repost Task";
+    if (d.mode === "edit-poster") return "Edit Task";
     return d.kind === "admin" ? "Post a Task (Admin)" : "Post a Task";
   }
   const isTemplateMode = () => S.draft && S.draft.mode.indexOf("template-") === 0;
+  const isEditMode = () => S.draft && S.draft.mode === "edit-poster";
   const FREE_FEE_TASKS = 10;
   const posterFeeFor = (postedCount) => (postedCount < FREE_FEE_TASKS ? 0 : 1);
   // Poster reward per worker: poster-chosen $0.10–$5.00. All hold math
@@ -2204,6 +2212,54 @@
       money(fee) + " platform fee + " + workers + " × " +
       money(posterCommissionCents(rewardCents) / 100) + " commission";
   };
+  // ---- Poster task edit: escrow adjustment (pure, cents) ----
+  // Held = stored escrowHeld + commissionHold (server decrements both on
+  // each approval; no-referrer commission returns to poster at approval,
+  // so held covers exactly the remaining unapproved slots).
+  function editEscrowCalc(approved, heldEscrowCents, heldCommissionCents, newWorkers, newRewardCents) {
+    const remaining = Math.max(0, newWorkers - approved);
+    const neededEscrowCents = remaining * newRewardCents;
+    const neededCommissionCents = remaining * posterCommissionCents(newRewardCents);
+    const heldCents = heldEscrowCents + heldCommissionCents;
+    return {
+      remaining, neededEscrowCents, neededCommissionCents, heldCents,
+      deltaCents: neededEscrowCents + neededCommissionCents - heldCents,
+    };
+  }
+  function editValidate(o) {
+    if (!Number.isInteger(o.newWorkers) || o.newWorkers < 1 || o.newWorkers > 6000)
+      return "Workers needed 1–6000 ke darmiyan rakho.";
+    if (o.newRewardCents < POSTER_REWARD_MIN_CENTS || o.newRewardCents > POSTER_REWARD_MAX_CENTS)
+      return "Workers will earn $0.10–$5.00 ke darmiyan rakho.";
+    if (o.newWorkers < o.approved + o.pending)
+      return "Workers " + (o.approved + o.pending) + " se kam nahi ho sakte — itne approved/pending hain.";
+    if (o.pending > 0 && o.newRewardCents !== o.oldRewardCents)
+      return "Pending submissions hain — pehle unhein approve/reject karo, phir reward change hoga. Workers barha sakte ho.";
+    if (o.deltaCents > o.balanceCents)
+      return "Balance kam hai — edit ke liye " + money(o.deltaCents / 100) +
+        " aur chahiye, balance " + money(o.balanceCents / 100) + " hai.";
+    return null;
+  }
+  const pendingCountForTask = (taskId) =>
+    S.posterSubmissions.filter((s) => s.taskId === taskId && normStatus(s) === "pending").length;
+  function editPreview() {
+    const task = taskById(S.draft.taskId) || {};
+    const approved = Math.max(0, Math.floor(approvedCount(task)) || 0);
+    const workers = Number(S.draft.workerCount) || 0;
+    const rewardCents = posterRewardCents(clampPosterReward(S.draft.reward));
+    const moneyChanged = workers !== workerCount(task) ||
+      rewardCents !== posterRewardCents(task.reward);
+    const calc = editEscrowCalc(approved,
+      Math.round((Number(task.escrowHeld) || 0) * 100),
+      Math.round((Number(task.commissionHold) || 0) * 100), workers, rewardCents);
+    const deltaCents = moneyChanged ? calc.deltaCents : 0;
+    return { task, approved, pending: pendingCountForTask(S.draft.taskId), calc, deltaCents, moneyChanged };
+  }
+  const editDeltaText = (deltaCents) => deltaCents > 0
+    ? "Balance se " + money(deltaCents / 100) + " katega"
+    : deltaCents < 0 ? money(-deltaCents / 100) + " balance mein wapas milega"
+    : "Balance mein koi change nahi";
+
   const posterFeeNote = () => {
     const posted = posterPostedCount();
     return posted < FREE_FEE_TASKS
@@ -2231,7 +2287,20 @@
       "</div>").join("");
     const workers = Number(d.workerCount) || 0;
     const fee = admin ? 0 : posterFee();
-    const holdBox = admin
+    const edit = !admin && isEditMode() ? editPreview() : null;
+    const holdBox = edit
+      ? '<div class="hold-box"><div class="row spread"><span>Escrow adjustment</span><strong id="hold-total">' +
+        editDeltaText(edit.deltaCents) + "</strong></div>" +
+        '<div class="small muted" id="hold-breakdown">Approved ' + edit.approved +
+        " · Pending " + edit.pending + " · Remaining slots " + edit.calc.remaining +
+        " · Abhi held " + money(edit.calc.heldCents / 100) + "</div>" +
+        '<div class="small muted">Platform fee edit par dobara nahi lagegi aur wapas bhi nahi hogi. ' +
+        "Approved workers ko mila paisa wapas nahi hoga.</div>" +
+        (edit.pending > 0
+          ? '<div class="small muted">Pending submissions hain, is liye reward abhi change nahi hoga — ' +
+            "pehle unhein approve/reject karo. Workers barha sakte ho.</div>" : "") +
+        '<div class="small muted">Current balance: ' + money((S.profile || {}).mainBalance) + "</div></div>"
+      : admin
       ? '<div class="notice">Admin task — no hold, no platform fee. Reward approval par credit hoga.</div>'
       : '<div class="hold-box"><div class="row spread"><span>Total hold</span><strong id="hold-total">' +
         money(posterHold(workers, fee, d.reward)) + "</strong></div>" +
@@ -2240,6 +2309,7 @@
         '<div class="small muted">Current balance: ' + money((S.profile || {}).mainBalance) + "</div></div>";
     const submitLabel = isTemplateMode()
       ? (d.mode === "template-edit" ? "Save Template" : "Create Template")
+      : isEditMode() ? "Save Changes"
       : (d.mode.indexOf("repost") === 0 ? "Repost Task" : "Post Task");
     if (!admin) {
       // SproutGigs-style poster Post Task page (restyle only — same
@@ -2274,16 +2344,20 @@
           '<button type="button" class="btn secondary small-btn sg-add" data-action="add-proof">+ Add Proof</button>' +
         "</section>" +
         '<section class="sg-section">' + sgHead("Job Settings") +
-          '<label class="field">Workers needed<span class="hint">1–6000</span>' +
-            '<input type="number" data-draft="workerCount" min="1" max="6000" step="1" inputmode="numeric" value="' + esc(d.workerCount) + '" /></label>' +
-          '<label class="field">Workers will earn ($)<span class="hint">$0.10–$5.00 per worker</span>' +
-            '<input type="number" data-draft="reward" min="0.10" max="5" step="0.01" inputmode="decimal" value="' + esc(d.reward) + '" /></label>' +
+          '<label class="field">Workers needed<span class="hint">1–6000' +
+            (edit ? ", kam az kam " + (edit.approved + edit.pending) + " (approved+pending)" : "") + '</span>' +
+            '<input type="number" data-draft="workerCount" min="' + (edit ? Math.max(1, edit.approved + edit.pending) : 1) +
+            '" max="6000" step="1" inputmode="numeric" value="' + esc(d.workerCount) + '" /></label>' +
+          '<label class="field">Workers will earn ($)<span class="hint">$0.10–$5.00 per worker' +
+            (edit && edit.pending > 0 ? " — pending submissions ki wajah se abhi locked" : "") + '</span>' +
+            '<input type="number" data-draft="reward" min="0.10" max="5" step="0.01" inputmode="decimal" value="' + esc(d.reward) + '"' +
+            (edit && edit.pending > 0 ? " disabled" : "") + ' /></label>' +
           '<label class="field">Max Pos/Freelancer<span class="hint">1–50</span>' +
             '<input type="number" data-draft="maxPos" min="1" max="50" step="1" inputmode="numeric" value="' + esc(d.maxPos) + '" /></label>' +
           '<label class="field">Auto-approve after (days)<span class="hint">1–7 days</span>' +
             '<input type="number" data-draft="autoApproveDays" min="1" max="7" step="1" inputmode="numeric" value="' + esc(d.autoApproveDays) + '" /></label>' +
           holdBox +
-          (!isTemplateMode()
+          (!isTemplateMode() && !isEditMode()
             ? '<label class="check-row"><input type="checkbox" data-draft-check="saveTemplate"' +
               (d.saveTemplate ? " checked" : "") + " /> Also save this job as a template</label>"
             : "") +
@@ -2370,7 +2444,7 @@
     const proofs = d.proofs.map((p, i) => ({
       label: String(p.label || "").trim() || ("Proof " + (i + 1)),
       type: p.type === "text" ? "text" : "screenshot",
-      required: true,
+      required: p.required !== false,
     }));
     if (!proofs.length) throw new Error("Kam az kam ek required proof rakho.");
     return {
@@ -2394,7 +2468,74 @@
     try { f = cleanDraft(); } catch (err) { return toast(err.message); }
     S.busy = true; render();
     try {
-      if (isTemplateMode()) {
+      if (isEditMode()) {
+        const taskId = d.taskId;
+        const [taskSnap, subSnap] = await Promise.all([
+          db.collection("tasks").doc(taskId).get(),
+          db.collection("task_submissions").where("taskId", "==", taskId).get(),
+        ]);
+        if (!taskSnap.exists) throw new Error("Job nahi mili.");
+        const before = taskSnap.data();
+        if (before.postedBy !== S.user.uid) throw new Error("Ye job tumhari nahi hai.");
+        const pending = docsOf(subSnap).filter((s) => normStatus(s) === "pending").length;
+        const approved = Math.max(0, Math.floor(Number(before.approvedCount)) || 0);
+        const oldWorkers = workerCount(before);
+        if (!isLiveTask(before) || (oldWorkers > 0 && approved >= oldWorkers))
+          throw new Error("Band/finished task ka reward/workers edit nahi hota.");
+        const newRewardCents = posterRewardCents(f.reward);
+        const oldRewardCents = posterRewardCents(before.reward);
+        const moneyChanged = f.workerCount !== oldWorkers || newRewardCents !== oldRewardCents;
+        const hasEscrow = typeof before.escrowHeld === "number" &&
+          typeof before.commissionHold === "number";
+        if (moneyChanged && !hasEscrow)
+          throw new Error("Is purani task ka escrow record nahi hai — reward/workers edit nahi ho sakta, title/detail edit kar sakte ho.");
+        const expectEscrowCents = Math.round((Number(before.escrowHeld) || 0) * 100);
+        const expectCommissionCents = Math.round((Number(before.commissionHold) || 0) * 100);
+        let deltaCents = 0;
+        await db.runTransaction(async (tx) => {
+          const taskRef = db.collection("tasks").doc(taskId);
+          const userRef = db.collection("users").doc(S.user.uid);
+          const tSnap = await tx.get(taskRef);
+          const uSnap = await tx.get(userRef);
+          if (!tSnap.exists) throw new Error("Job nahi mili.");
+          if (!uSnap.exists) throw new Error("Profile nahi mila.");
+          const t = tSnap.data();
+          if (t.postedBy !== S.user.uid) throw new Error("Ye job tumhari nahi hai.");
+          const txApproved = Math.max(0, Math.floor(Number(t.approvedCount)) || 0);
+          const txEscrowCents = Math.round((Number(t.escrowHeld) || 0) * 100);
+          const txCommissionCents = Math.round((Number(t.commissionHold) || 0) * 100);
+          if (txApproved !== approved || txEscrowCents !== expectEscrowCents ||
+              txCommissionCents !== expectCommissionCents ||
+              workerCount(t) !== oldWorkers || posterRewardCents(t.reward) !== oldRewardCents ||
+              !isLiveTask(t))
+            throw new Error("Task abhi update ho gaya hai — page refresh karke dobara try karo.");
+          const calc = editEscrowCalc(txApproved, txEscrowCents, txCommissionCents,
+            f.workerCount, newRewardCents);
+          deltaCents = moneyChanged ? calc.deltaCents : 0;
+          const balanceCents = Math.round((Number(uSnap.data().mainBalance) || 0) * 100);
+          const err = editValidate({
+            newWorkers: f.workerCount, newRewardCents, oldRewardCents,
+            approved: txApproved, pending, deltaCents, balanceCents,
+          });
+          if (err) throw new Error(err);
+          if (deltaCents !== 0) {
+            tx.update(userRef, {
+              mainBalance: (balanceCents - deltaCents) / 100, updatedAt: TS(),
+            });
+          }
+          const taskUpdate = { ...f, updatedAt: TS() };
+          if (moneyChanged) {
+            taskUpdate.escrowHeld = calc.neededEscrowCents / 100;
+            taskUpdate.commissionHold = calc.neededCommissionCents / 100;
+            if (calc.remaining === 0) taskUpdate.status = "finished";
+          }
+          tx.update(taskRef, taskUpdate);
+        });
+        toast("Task update ho gayi — " + editDeltaText(deltaCents) + ".");
+        S.draft = null;
+        await loadAll();
+        openMyJobsSilent("poster");
+      } else if (isTemplateMode()) {
         if (d.mode === "template-edit" && d.templateId) {
           await db.collection("job_templates").doc(d.templateId).update({ ...templateDoc(f, d.kind), updatedAt: TS() });
           toast("Template save ho gaya.");
@@ -3283,12 +3424,19 @@
       return render();
     }
     if (action === "form-cancel") {
+      const wasEdit = isEditMode();
       S.draft = null;
-      if (S.page) S.page = null; else S.adminSection = "review";
+      if (wasEdit) openMyJobsSilent("poster");
+      else if (S.page) S.page = null; else S.adminSection = "review";
       return render();
     }
     if (action === "submit-post-form") return submitPostForm();
-    if (action === "edit-job") { S.sheet = { type: "edit-job", id: el.dataset.id }; return render(); }
+    if (action === "edit-job") {
+      const task = taskById(el.dataset.id);
+      if (task && el.dataset.kind === "poster" && task.postedBy === S.user.uid &&
+          jobGroup(task) === "running") return openEditJob(task);
+      S.sheet = { type: "edit-job", id: el.dataset.id }; return render();
+    }
     if (action === "save-edit-job") {
       const title = ((document.getElementById("edit-job-title") || {}).value || "").trim();
       const description = ((document.getElementById("edit-job-desc") || {}).value || "").trim();
@@ -3480,9 +3628,17 @@
         const workers = Number(S.draft.workerCount) || 0;
         const total = document.getElementById("hold-total");
         const breakdown = document.getElementById("hold-breakdown");
-        const fee = posterFee();
-        if (total) total.textContent = money(posterHold(workers, fee, S.draft.reward));
-        if (breakdown) breakdown.textContent = posterHoldBreakdown(workers, fee, S.draft.reward);
+        if (isEditMode()) {
+          const edit = editPreview();
+          if (total) total.textContent = editDeltaText(edit.deltaCents);
+          if (breakdown) breakdown.textContent = "Approved " + edit.approved +
+            " · Pending " + edit.pending + " · Remaining slots " + edit.calc.remaining +
+            " · Abhi held " + money(edit.calc.heldCents / 100);
+        } else {
+          const fee = posterFee();
+          if (total) total.textContent = money(posterHold(workers, fee, S.draft.reward));
+          if (breakdown) breakdown.textContent = posterHoldBreakdown(workers, fee, S.draft.reward);
+        }
       }
       return;
     }

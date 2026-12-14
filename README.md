@@ -48,7 +48,7 @@ Shuru: 2026-12-09, Rizwan ke kehne par ("Standalone version banao").
 - 3-dot menu: tabs, Upgrade (green ✓ upgraded par), Settings (dark mode), Log out
 
 ### Phase 2 — Poster + Admin
-- Poster: Post a Task (steps section, required proofs, job settings, category, escrow hold), My Jobs (status + category filter, search, sort), submissions review (approve/reject, server settlement endpoint), edit (title/description), close early, repost, delete
+- Poster: Post a Task (steps section, required proofs, job settings, category, escrow hold), My Jobs (status + category filter, search, sort), submissions review (approve/reject, server settlement endpoint), full edit (title/detail/category/steps/proofs/workers/reward, escrow adjustment), close early, repost, delete
 - Admin: Post a Task (admin rules), review queues (submissions/deposits/withdrawals, status filters), All submissions/Proofs, Users list (upgrade filter + search, balance adjust, make/remove employee), Settings (fees, timers, appearance), announcement notification
 - Employee role: sirf review queues
 - My Job Templates: poster + admin (NEW TEMPLATE, list count/sort/search, use/edit/delete, save-as-template tick + job menu)
@@ -146,7 +146,7 @@ Banaya gaya:
   $3.75 — balance kam ho to posting refuse, kuch write nahi hota),
   "Also save this job as a template" tick. My Jobs (status chips All
   Jobs/Running/Finished/Closed early-Hidden + category chips + search +
-  sort, sab combined; menu: Edit sirf title/description, Close early,
+  sort, sab combined; menu: Edit (running task full edit — workers 1–6000, reward $0.10–$5, escrow delta ek transaction mein debit/refund, pending submissions hon to reward locked, workers approved+pending se kam nahi; band/finished aur admin task sirf title/detail), Close early,
   Repost pre-filled naye escrow/fee ke saath, Delete, Save as Template;
   close/delete par unspent reward + leftover commission refund, fee nahi,
   pending submissions reject + worker ko notification). Poster review
