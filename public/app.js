@@ -2147,7 +2147,8 @@
     d.proofs = proofs.length
       ? proofs.map((p) => ({ label: p.label, type: p.type }))
       : [{ label: "Proof 1", type: "screenshot" }];
-    d.workerCount = workerCount(src) || d.workerCount;
+    d.workerCount = Math.min(kind === "admin" ? 5000 : 6000,
+      Math.max(1, workerCount(src) || d.workerCount));
     d.reward = kind === "admin" ? (Number(src.reward) || 0) : 0.10;
     d.maxPos = kind === "admin" ? 1 : (Number(src.maxPos) || 1);
     d.autoApproveDays = Number(src.autoApproveDays) || 7;
@@ -2167,7 +2168,27 @@
     return d.kind === "admin" ? "Post a Task (Admin)" : "Post a Task";
   }
   const isTemplateMode = () => S.draft && S.draft.mode.indexOf("template-") === 0;
-  const posterHold = (workers) => round2(workers * 0.10 + 1 + workers * 0.01);
+  const FREE_FEE_TASKS = 10;
+  const posterFeeFor = (postedCount) => (postedCount < FREE_FEE_TASKS ? 0 : 1);
+  const posterHold = (workers, fee) => round2(workers * 0.10 + (fee == null ? 1 : fee) + workers * 0.01);
+  // Poster tasks already posted: counter on user doc (incremented in the
+  // posting transaction, so deleting a task does not reset the free
+  // quota). Counter absent (old accounts) => count existing own tasks.
+  const posterPostedCount = () => {
+    const c = Number((S.profile || {}).posterTasksPosted);
+    if (Number.isInteger(c) && c >= 0) return c;
+    return S.tasks.filter((t) => S.user && t.postedBy === S.user.uid).length;
+  };
+  const posterFee = () => posterFeeFor(posterPostedCount());
+  const posterHoldBreakdown = (workers, fee) => workers + " workers × $0.10 + " +
+    money(fee) + " platform fee + " + workers + " × $0.01 commission";
+  const posterFeeNote = () => {
+    const posted = posterPostedCount();
+    return posted < FREE_FEE_TASKS
+      ? "Pehle 10 tasks par platform fee nahi — is task ke saath " +
+        (FREE_FEE_TASKS - posted) + " free-fee task baqi hain."
+      : "Pehle 10 free-fee tasks ho chuke hain — ab har task par $1 platform fee lagegi.";
+  };
 
   function postFormHtml() {
     const d = S.draft;
@@ -2187,12 +2208,13 @@
       (i > 0 ? '<button type="button" class="btn ghost small-btn" data-action="remove-proof" data-index="' + i + '">✕</button>' : "") +
       "</div>").join("");
     const workers = Number(d.workerCount) || 0;
+    const fee = admin ? 0 : posterFee();
     const holdBox = admin
       ? '<div class="notice">Admin task — no hold, no platform fee. Reward approval par credit hoga.</div>'
       : '<div class="hold-box"><div class="row spread"><span>Total hold</span><strong id="hold-total">' +
-        money(posterHold(workers)) + "</strong></div>" +
-        '<div class="small muted" id="hold-breakdown">' + workers + " workers × $0.10 + $1 platform fee + " +
-        workers + " × $0.01 commission</div>" +
+        money(posterHold(workers, fee)) + "</strong></div>" +
+        '<div class="small muted" id="hold-breakdown">' + posterHoldBreakdown(workers, fee) + "</div>" +
+        (isTemplateMode() ? "" : '<div class="small muted">' + posterFeeNote() + "</div>") +
         '<div class="small muted">Current balance: ' + money((S.profile || {}).mainBalance) + "</div></div>";
     const submitLabel = isTemplateMode()
       ? (d.mode === "template-edit" ? "Save Template" : "Create Template")
@@ -2230,8 +2252,8 @@
           '<button type="button" class="btn secondary small-btn sg-add" data-action="add-proof">+ Add Proof</button>' +
         "</section>" +
         '<section class="sg-section">' + sgHead("Job Settings") +
-          '<label class="field">Workers needed<span class="hint">25–5000</span>' +
-            '<input type="number" data-draft="workerCount" min="25" max="5000" step="1" inputmode="numeric" value="' + esc(d.workerCount) + '" /></label>' +
+          '<label class="field">Workers needed<span class="hint">1–6000</span>' +
+            '<input type="number" data-draft="workerCount" min="1" max="6000" step="1" inputmode="numeric" value="' + esc(d.workerCount) + '" /></label>' +
           '<label class="field">Workers will earn<input type="text" value="$0.10 (fixed)" readonly /></label>' +
           '<label class="field">Max Pos/Freelancer<span class="hint">1–50</span>' +
             '<input type="number" data-draft="maxPos" min="1" max="50" step="1" inputmode="numeric" value="' + esc(d.maxPos) + '" /></label>' +
@@ -2305,9 +2327,9 @@
     const title = String(d.title || "").trim();
     if (!title) throw new Error("Title likho.");
     const workers = Number(d.workerCount);
-    const minW = admin ? 1 : 25;
-    if (!Number.isInteger(workers) || workers < minW || workers > 5000)
-      throw new Error("Workers needed " + minW + "–5000 ke darmiyan rakho.");
+    const maxW = admin ? 5000 : 6000;
+    if (!Number.isInteger(workers) || workers < 1 || workers > maxW)
+      throw new Error("Workers needed 1–" + maxW + " ke darmiyan rakho.");
     const maxPos = admin ? 1 : Number(d.maxPos);
     if (!admin && (!Number.isInteger(maxPos) || maxPos < 1 || maxPos > 50))
       throw new Error("Max Pos/Freelancer 1–50 ke darmiyan rakho.");
@@ -2373,28 +2395,45 @@
         await loadAll();
         S.tab = "admin"; openMyJobsSilent("admin");
       } else {
-        const hold = posterHold(f.workerCount);
         const taskRef = db.collection("tasks").doc();
         const tplRef = d.saveTemplate ? db.collection("job_templates").doc() : null;
+        // Fee decision is recomputed inside the transaction from the
+        // live counter (never stale UI). Counter absent => seed it from
+        // existing own tasks count, queried before the transaction.
+        let seedCount = null;
+        if (!Number.isInteger(Number((S.profile || {}).posterTasksPosted))) {
+          const ownSnap = await db.collection("tasks").where("postedBy", "==", S.user.uid).get();
+          seedCount = ownSnap.size;
+        }
+        let hold = 0, chargedFee = 1;
         await db.runTransaction(async (tx) => {
           const userRef = db.collection("users").doc(S.user.uid);
           const snap = await tx.get(userRef);
           if (!snap.exists) throw new Error("Profile nahi mila.");
-          const balance = Number(snap.data().mainBalance) || 0;
+          const data = snap.data();
+          const posted = Number.isInteger(Number(data.posterTasksPosted)) && Number(data.posterTasksPosted) >= 0
+            ? Number(data.posterTasksPosted) : (seedCount || 0);
+          chargedFee = posterFeeFor(posted);
+          hold = posterHold(f.workerCount, chargedFee);
+          const balance = Number(data.mainBalance) || 0;
           if (balance < hold) {
             throw new Error("Balance kam hai — is task ke liye " + money(hold) +
               " hold chahiye, balance " + money(balance) + " hai. Pehle deposit karo.");
           }
-          tx.update(userRef, { mainBalance: round2(balance - hold), updatedAt: TS() });
+          tx.update(userRef, {
+            mainBalance: round2(balance - hold),
+            posterTasksPosted: posted + 1, updatedAt: TS(),
+          });
           tx.set(taskRef, {
             ...f, postedBy: S.user.uid, status: "active",
             escrowHeld: round2(f.workerCount * 0.10),
             commissionHold: round2(f.workerCount * 0.01),
-            platformFee: 1, approvedCount: 0, createdAt: TS(), updatedAt: TS(),
+            platformFee: chargedFee, approvedCount: 0, createdAt: TS(), updatedAt: TS(),
           });
           if (tplRef) tx.set(tplRef, { ...templateDoc(f, "poster"), createdAt: TS(), updatedAt: TS() });
         });
-        toast("Task post ho gaya — " + money(hold) + " hold ho gaya.");
+        toast("Task post ho gaya — " + money(hold) + " hold ho gaya" +
+          (chargedFee === 0 ? " (platform fee nahi lagi, pehle 10 tasks mein se hai)." : "."));
         S.draft = null;
         await loadAll();
         openMyJobsSilent("poster");
@@ -2495,7 +2534,8 @@
       title: task.title || "", description: task.description || "",
       category: taskCategory(task), taskSteps: taskSteps(task),
       proofs: proofRequirements(task).map((p) => ({ label: p.label, type: p.type, required: true })),
-      workerCount: workerCount(task) || (kind === "admin" ? 1 : 25),
+      workerCount: Math.min(kind === "admin" ? 5000 : 6000,
+        Math.max(1, workerCount(task) || (kind === "admin" ? 1 : 25))),
       reward: kind === "admin" ? (Number(task.reward) || 0) : 0.10,
       maxPos: kind === "admin" ? 1 : (Number(task.maxPos) || 1),
       autoApproveDays: Number(task.autoApproveDays) || 7,
@@ -3247,7 +3287,9 @@
         message: '"' + (task.title || "Task") + '" ' +
           (isDelete ? "delete ho jayegi." : "band ho jayegi.") +
           " Pending submissions reject ho jayengi aur workers ko notification jayegi." +
-          (refund > 0 ? " Bacha hua escrow " + money(refund) + " tumhein refund ho jayega (platform fee wapas nahi)." : ""),
+          (refund > 0 ? " Bacha hua escrow " + money(refund) + " tumhein refund ho jayega" +
+            (Number(task.platformFee) > 0 || task.platformFee == null
+              ? " (platform fee wapas nahi)." : ".") : ""),
         confirmLabel: isDelete ? "Delete" : "Close early",
         confirmAction: isDelete ? "delete" : "close", id: el.dataset.id,
       };
@@ -3410,9 +3452,9 @@
         const workers = Number(el.value) || 0;
         const total = document.getElementById("hold-total");
         const breakdown = document.getElementById("hold-breakdown");
-        if (total) total.textContent = money(posterHold(workers));
-        if (breakdown) breakdown.textContent = workers + " workers × $0.10 + $1 platform fee + " +
-          workers + " × $0.01 commission";
+        const fee = posterFee();
+        if (total) total.textContent = money(posterHold(workers, fee));
+        if (breakdown) breakdown.textContent = posterHoldBreakdown(workers, fee);
       }
       return;
     }
