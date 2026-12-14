@@ -577,24 +577,46 @@
   }
 
   // ------------------------------------------------------------ proof sheet
+  // SproutGigs-style submit page: expected steps, required proofs,
+  // then numbered proof inputs. Submission logic unchanged.
+  function sgHead(text) {
+    return '<h3 class="sg-head"><span class="q-badge" aria-hidden="true">?</span>' + esc(text) + "</h3>";
+  }
   function proofSheetHtml(task) {
     const reqs = proofRequirements(task);
     const fields = reqs.map((r, i) => {
+      const head = '<p class="proof-item-head">' + (i + 1) + ". " + esc(r.label) +
+        " — " + (r.type === "screenshot" ? "Screenshot" : "Text") +
+        (r.required ? " *" : " (optional)") + "</p>";
       if (r.type === "screenshot") {
-        return '<label class="field">' + esc(r.label) + " — Screenshot" + (r.required ? " *" : " (optional)") +
-          '<span class="hint">Screenshot upload karo (max 2MB, auto-compress ho jayega)</span>' +
+        return '<div class="proof-item">' + head +
+          '<p class="hint">Upload a screenshot (max 2MB, auto-compress ho jayega)</p>' +
           '<input type="file" id="proof-file-' + i + '" accept="image/*" />' +
-          '<span id="proof-preview-' + i + '"></span></label>';
+          '<span id="proof-preview-' + i + '"></span></div>';
       }
-      return '<label class="field">' + esc(r.label) + " — Text" + (r.required ? " *" : " (optional)") +
-        '<span class="hint">Type your proof here. Never send a password.</span>' +
-        '<textarea id="proof-text-' + i + '" placeholder="Type your proof here"></textarea></label>';
+      return '<div class="proof-item">' + head +
+        '<p class="hint">Type your proof here. Never send a password.</p>' +
+        '<textarea id="proof-text-' + i + '" placeholder="Type your proof here"></textarea></div>';
     }).join("");
-    const steps = taskSteps(task);
-    return "<h2>Submit proof</h2>" +
-      '<p class="muted small"><strong>' + esc(task.title || "Task") + "</strong> · +" + money(task.reward) + "</p>" +
-      (steps.length ? '<ol class="steps small">' + steps.map((s) => "<li>" + esc(s) + "</li>").join("") + "</ol>" : "") +
-      "<p class=\"small\">Submit your proofs below</p>" + fields +
+    const desc = String(task.description || "").trim();
+    const steps = taskSteps(task).map((s) => String(s || "").trim()).filter(Boolean);
+    const expected = [...(desc ? [desc] : []), ...steps];
+    if (!expected.length) expected.push("Task complete karo aur neeche apna proof submit karo.");
+    const requiredList = reqs.map((r) =>
+      esc(r.label) + " — " + (r.type === "screenshot"
+        ? "upload a clear screenshot"
+        : "type your text proof") +
+      (r.required ? "" : " (optional)"));
+    return '<h2 class="sg-title">' + esc(task.title || "Task") + "</h2>" +
+      '<p class="muted small">Reward: <strong>+' + money(task.reward) + "</strong></p>" +
+      '<section class="sg-section">' + sgHead("What is expected from freelancers?") +
+        '<ol class="sg-list">' + expected.map((s) => "<li>" + esc(s) + "</li>").join("") + "</ol></section>" +
+      '<section class="sg-section">' + sgHead("Required proof that task was finished?") +
+        '<ol class="sg-list">' + requiredList.map((s) => "<li>" + s + "</li>").join("") + "</ol></section>" +
+      '<section class="sg-section">' + sgHead("Submit your proofs below") + fields +
+        '<div class="proof-item"><p class="proof-item-head">Comment (optional)</p>' +
+        '<p class="hint">Agar kuch batana ho to yahan likho. Password kabhi mat bhejna.</p>' +
+        '<textarea id="proof-comment" placeholder="Optional comment"></textarea></div></section>' +
       '<div class="row" style="margin-top:16px">' +
         '<button class="btn ghost" data-action="close-sheet" style="flex:1">CANCEL</button>' +
         '<button class="btn" data-action="submit-proof" data-id="' + esc(task.id) + '" style="flex:1;background:var(--green);color:#fff" ' +
@@ -637,17 +659,26 @@
     const reqs = proofRequirements(task);
     let screenshotUrl = "";
     const textParts = [];
+    // Capture inputs BEFORE re-rendering for busy state, warna
+    // render file/text selection saaf kar deta hai.
+    const captured = reqs.map((r, i) => {
+      if (r.type === "screenshot") {
+        const input = document.getElementById("proof-file-" + i);
+        return { file: (input && input.files && input.files[0]) || null };
+      }
+      return { value: ((document.getElementById("proof-text-" + i) || {}).value || "").trim() };
+    });
+    const comment = ((document.getElementById("proof-comment") || {}).value || "").trim().slice(0, 1000);
     S.busy = true; render();
     try {
       for (let i = 0; i < reqs.length; i++) {
         const r = reqs[i];
         if (r.type === "screenshot") {
-          const input = document.getElementById("proof-file-" + i);
-          const file = input && input.files && input.files[0];
+          const file = captured[i].file;
           if (!file && r.required) throw new Error(r.label + " ka screenshot zaroori hai.");
           if (file) screenshotUrl = await fileToDataUrl(file);
         } else {
-          const value = ((document.getElementById("proof-text-" + i) || {}).value || "").trim();
+          const value = captured[i].value;
           if (!value && r.required) throw new Error(r.label + " ka text proof zaroori hai.");
           if (value) textParts.push(value);
         }
@@ -662,6 +693,7 @@
         workerEmail: (S.profile && S.profile.email) || S.user.email || "",
         screenshotUrl,
         textProof: textParts.join("\n"),
+        comment,
         status: "pending",
         createdAt: TS(),
       });
@@ -1531,7 +1563,8 @@
   }
   const proofMediaHtml = (s) =>
     (s.screenshotUrl ? '<img class="thumb review-thumb" alt="Proof screenshot" src="' + esc(s.screenshotUrl) + '" />' : "") +
-    (s.textProof ? '<p class="small proof-text">' + esc(s.textProof) + "</p>" : "");
+    (s.textProof ? '<p class="small proof-text">' + esc(s.textProof) + "</p>" : "") +
+    (s.comment ? '<p class="small proof-text muted">Comment: ' + esc(s.comment) + "</p>" : "");
 
   // ------------------------------------------------------------ sub-pages
   function pageHeadHtml(title) {

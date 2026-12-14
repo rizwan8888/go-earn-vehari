@@ -284,3 +284,28 @@ a.btn { display: inline-block; text-decoration: none; }
 .store-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .store-empty { grid-column: 1 / -1; text-align: center; padding: 28px 16px; }
 .store-empty-ico { font-size: 40px; line-height: 1; margin-bottom: 10px; }
+
+/* SproutGigs-style submit/proof page */
+.sg-title { margin: 0 0 4px; font-size: 20px; font-weight: 800; line-height: 1.35; overflow-wrap: anywhere; }
+.sg-section { margin-top: 22px; }
+.sg-head {
+  display: flex; align-items: center; gap: 9px;
+  margin: 0 0 10px; font-size: 16px; font-weight: 800; color: var(--accent-strong);
+}
+.q-badge {
+  flex: none; width: 20px; height: 20px; border-radius: 6px;
+  display: grid; place-items: center;
+  background: var(--accent-soft); color: var(--accent-strong);
+  font-size: 13px; font-weight: 800;
+}
+.sg-list { margin: 0; padding-left: 24px; }
+.sg-list li { margin: 7px 0; line-height: 1.5; overflow-wrap: anywhere; }
+.proof-item { margin: 16px 0; }
+.proof-item-head { margin: 0 0 4px; font-size: 15px; font-weight: 700; line-height: 1.45; overflow-wrap: anywhere; }
+.proof-item .hint { margin: 0 0 6px; font-size: 13px; color: var(--muted); }
+.proof-item input[type="file"] {
+  width: 100%; padding: 12px; font-size: 15px;
+  border: 1px dashed var(--border); border-radius: 12px;
+  background: var(--surface-2); color: var(--text);
+}
+.proof-item textarea { margin-top: 0; }
