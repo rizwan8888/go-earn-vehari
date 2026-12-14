@@ -444,3 +444,27 @@ se deta hai (VPS par default 3000).
   kar ban sakta hai — pehle web version live + test kar lo.
 - **Costs dobara:** domain ~$10–15/year, hosting ~$5–10/month —
   estimates hain, asal price provider/plan par hai.
+
+## Store + Cashback (2026-12-14 — dono options live)
+
+- **In-app store:** Admin → Store → Products mein admin product lagata hai
+  (name, price $, cashback %, category Mobile/Fashion/Home/Electronics/Other,
+  image URL optional, stock optional — khaali = unlimited). User Store page
+  se balance se buy karta hai: price foran kat ti hai, order pending rehta
+  hai, cashback sirf admin approval par balance mein milta hai. Admin order
+  reject kare to poori price refund + stock wapas. Dobara review par double
+  credit/refund nahi hota.
+- **External shops:** Admin → Store → Shops mein shop link (https) + cashback
+  % lagata hai. User shop visit karke khareedari ke baad claim submit karta
+  hai (order amount, order ID/text proof ya screenshot). Cashback server
+  shop % se khud compute karta hai (claim amount max $10,000); admin
+  approval par balance mein milta hai.
+- **Data:** `store_products`, `store_shops`, `store_orders`,
+  `cashback_claims` — sab server-only collections (firebase-admin),
+  Firestore Rules republish nahi chahiye. Endpoints: `/api/store/catalog`,
+  `/api/store/me`, `/api/store/buy`, `/api/store/claim`,
+  `/api/store/admin` (+ product/shop/delete/review). Service account na ho
+  to saaf 503, UI mein unavailable message.
+- **Wallet:** Cashback Earnings card ab asal approved orders+claims se
+  banta hai (Last 3 Months + Current Month, pending alag).
+- Employee ko store management nahi milta — sirf admin.

@@ -61,6 +61,14 @@
     sheet: null,         // { type: 'proof'|'deposit'|'withdraw'|'upgrade-first', taskId? }
     categoryFilter: "all",
     storeCategory: "all",
+    storeTab: "products", // products|shops|mine
+    storeSearch: "",
+    myStoreFilter: "all",
+    store: { loaded: false, error: "", products: [], shops: [], orders: [], claims: [] },
+    adminStoreTab: "products", // products|shops|orders|claims
+    adminOrderFilter: "pending",
+    adminClaimFilter: "pending",
+    adminStore: { loaded: false, error: "", products: [], shops: [], orders: [], claims: [] },
     submissionFilter: "all",
     teamFilter: "all",   // all | upgraded | not-upgraded
     teamSearch: "",
@@ -287,6 +295,7 @@
       S.staff = { submissions: [], deposits: [], withdraws: [], users: [] };
       S.staffLoaded = false;
     }
+    await loadStore();
     // Phase 3: settings (re)loaded — re-arm auto-logout, register FCM token.
     armAutoLogout();
     initFcm();
@@ -757,9 +766,8 @@
     }).join("");
   }
 
-  // SproutGigs-style earnings breakdown (display only — koi money logic nahi).
-  // Tasks Earnings asal submissions se; Cashback ka abhi koi source nahi,
-  // is liye woh card $0.00 dikhata hai (SproutGigs ke Gigs card ki tarah).
+  // SproutGigs-style earnings breakdown. Tasks Earnings asal submissions se;
+  // Cashback Earnings store orders + shop claims se (server data).
   const money2 = (n) => "$" + (Number(n) || 0).toFixed(2);
   function earningsCardHtml(title, last3, currentEarned, currentPending) {
     const row = (label, amount) =>
@@ -800,46 +808,546 @@
         if (bucket) bucket.amount += reward;
       }
     });
-    const zero3 = last3.map((m) => ({ label: m.label, amount: 0 }));
+    // Cashback: approved orders+claims by month, pending current mein.
+    const cbLast3 = last3.map((m) => ({ key: m.key, label: m.label, amount: 0 }));
+    let cbCurrent = 0;
+    let cbPending = 0;
+    cashbackItems().forEach((x) => {
+      const amt = Number(x.cashback) || 0;
+      if (!(amt > 0)) return;
+      const status = String(x.status || "").toLowerCase();
+      if (status === "pending") { cbPending += amt; return; }
+      if (status !== "approved") return;
+      const t = tsValue(x.reviewedAt) || tsValue(x.createdAt);
+      if (!t) return;
+      const key = monthKey(new Date(t));
+      if (key === currentKey) cbCurrent += amt;
+      else {
+        const bucket = cbLast3.find((m) => m.key === key);
+        if (bucket) bucket.amount += amt;
+      }
+    });
     return earningsCardHtml("Tasks Earnings", last3, currentEarned, currentPending) +
-      earningsCardHtml("Cashback Earnings", zero3, 0, 0);
+      earningsCardHtml("Cashback Earnings", cbLast3, round2(cbCurrent), round2(cbPending));
   }
 
 
-  // Store page (sirf page/design — abhi koi product, khareedari ya cashback
-  // credit nahi; products aane par yahi page aage barhega).
+  // ---------------------------------------------------------- store/cashback
+  // In-app products (balance se buy, cashback admin approval par) +
+  // external shops (link + claim, admin approval par cashback). Saara data
+  // server API se aata hai (server-only collections, rules republish nahi).
+  const STORE_CATS = [
+    ["all", "All"], ["mobile", "Mobile"], ["fashion", "Fashion"],
+    ["home", "Home"], ["electronics", "Electronics"], ["other", "Other"],
+  ];
+  const storeCatLabel = (c) => {
+    const f = STORE_CATS.find(([v]) => v === c);
+    return f ? f[1] : "Other";
+  };
+  const storeCashback = (amount, pct) =>
+    Math.round(((Number(amount) || 0) * (Number(pct) || 0)) ) / 100;
+
+  async function apiGet(path) {
+    const token = await S.user.getIdToken();
+    const res = await fetch(path, { headers: { Authorization: "Bearer " + token } });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const err = new Error(data.error || ("Request failed (" + res.status + ")"));
+      err.status = res.status;
+      throw err;
+    }
+    return data;
+  }
+
+  async function loadStore() {
+    if (!S.user) return;
+    try {
+      const [catalog, mine] = await Promise.all([
+        apiGet("/api/store/catalog"), apiGet("/api/store/me"),
+      ]);
+      S.store.products = catalog.products || [];
+      S.store.shops = catalog.shops || [];
+      S.store.orders = mine.orders || [];
+      S.store.claims = mine.claims || [];
+      S.store.error = "";
+      S.store.loaded = true;
+    } catch (err) {
+      S.store.error = err && err.status === 503
+        ? "Store abhi available nahi — server par service account set honay ke baad chalega."
+        : "Store load nahi ho saka — refresh karke dobara try karo.";
+      S.store.loaded = true;
+    }
+    if (S.profile && S.profile.isAdmin) await loadAdminStore();
+  }
+
+  async function loadAdminStore() {
+    if (!S.user || !(S.profile && S.profile.isAdmin)) return;
+    try {
+      const data = await apiGet("/api/store/admin");
+      S.adminStore.products = data.products || [];
+      S.adminStore.shops = data.shops || [];
+      S.adminStore.orders = data.orders || [];
+      S.adminStore.claims = data.claims || [];
+      S.adminStore.error = "";
+      S.adminStore.loaded = true;
+    } catch (err) {
+      S.adminStore.error = err && err.status === 503
+        ? "Store server par configured nahi hai (service account chahiye)."
+        : "Store admin data load nahi ho saka.";
+      S.adminStore.loaded = true;
+    }
+  }
+
+  function cashbackItems() {
+    return [...(S.store.orders || []), ...(S.store.claims || [])];
+  }
+  function cashbackTotals() {
+    let earned = 0, pending = 0;
+    cashbackItems().forEach((x) => {
+      const amt = Number(x.cashback) || 0;
+      const st = String(x.status || "").toLowerCase();
+      if (st === "approved") earned += amt;
+      else if (st === "pending") pending += amt;
+    });
+    return { earned: round2(earned), pending: round2(pending) };
+  }
+
   function storeEntryCardHtml() {
+    const t = cashbackTotals();
     return '<button type="button" class="card store-entry" data-action="open-store">' +
       '<span class="store-entry-ico">\u{1F6CD}</span>' +
       '<span class="store-entry-text"><strong>Store</strong>' +
-      '<span class="small muted">Shopping par cashback — jald aa raha hai</span></span>' +
-      '<span class="badge">Coming soon</span><span class="store-entry-chev">›</span></button>';
+      '<span class="small muted">Shopping par cashback' +
+      (t.earned > 0 ? " · earned " + money2(t.earned) : "") + "</span></span>" +
+      '<span class="badge">Cashback</span><span class="store-entry-chev">›</span></button>';
   }
+
+  function productCardHtml(p) {
+    const cb = storeCashback(p.price, p.cashbackPct);
+    const out = p.stock !== null && p.stock !== undefined && !(Number(p.stock) > 0);
+    return '<article class="card product-card">' +
+      (p.imageUrl ? '<img class="product-img" alt="" src="' + esc(p.imageUrl) + '" />'
+        : '<div class="product-img product-noimg">\u{1F6CD}</div>') +
+      "<strong>" + esc(p.name || "Product") + "</strong>" +
+      (p.description ? '<p class="small muted" style="margin:4px 0">' + esc(p.description) + "</p>" : "") +
+      '<div class="row wrap" style="margin:6px 0"><span class="badge">' + storeCatLabel(p.category) + "</span>" +
+      '<span class="badge cashback-badge">' + esc(p.cashbackPct) + "% cashback</span>" +
+      (p.stock !== null && p.stock !== undefined
+        ? '<span class="small muted">' + (out ? "Stock khatam" : "Stock: " + esc(p.stock)) + "</span>" : "") +
+      "</div>" +
+      '<div class="row spread"><span class="product-price">' + money2(p.price) + "</span>" +
+      '<span class="small earn-amt">+' + money2(cb) + " cashback</span></div>" +
+      '<button class="btn block" style="margin-top:10px" data-action="store-buy-open" data-id="' +
+      esc(p.id) + '"' + (out || S.busy ? " disabled" : "") + ">" +
+      (out ? "Out of stock" : "Buy karo") + "</button></article>";
+  }
+
+  function storeProductsHtml() {
+    const q = S.storeSearch.trim().toLowerCase();
+    const shown = (S.store.products || []).filter((p) =>
+      (S.storeCategory === "all" || p.category === S.storeCategory) &&
+      (!q || String(p.name || "").toLowerCase().includes(q) ||
+        String(p.description || "").toLowerCase().includes(q)));
+    return '<label class="field"><input type="search" id="store-search" placeholder="Product search karo" value="' +
+      esc(S.storeSearch) + '" /></label>' +
+      "<section>" + chipsHtml("store", STORE_CATS, S.storeCategory) + "</section>" +
+      '<section class="store-grid" id="store-products-list">' +
+      (shown.length ? shown.map(productCardHtml).join("")
+        : '<div class="card empty store-empty"><div class="store-empty-ico">\u{1F6CD}</div>' +
+          "<strong>Abhi koi product nahi hai</strong>" +
+          '<p class="small muted" style="margin:6px 0 0">Jab admin products lagayega, woh yahan nazar aayen ge.</p></div>') +
+      "</section>";
+  }
+
+  function shopCardHtml(sh) {
+    return '<article class="card"><div class="row spread" style="align-items:flex-start">' +
+      '<div class="row" style="gap:10px">' +
+      (sh.imageUrl ? '<img class="shop-logo" alt="" src="' + esc(sh.imageUrl) + '" />'
+        : '<span class="shop-logo shop-noimg">\u{1F3EC}</span>') +
+      "<span><strong>" + esc(sh.name || "Shop") + "</strong>" +
+      '<div class="small muted">' + storeCatLabel(sh.category) + "</div></span></div>" +
+      '<span class="badge cashback-badge">' + esc(sh.cashbackPct) + "% cashback</span></div>" +
+      '<div class="row" style="margin-top:12px">' +
+      '<a class="btn secondary" style="flex:1;text-align:center" href="' + esc(sh.url) +
+      '" target="_blank" rel="noopener noreferrer">Visit shop</a>' +
+      '<button class="btn" style="flex:1" data-action="store-claim-open" data-id="' + esc(sh.id) +
+      '"' + (S.busy ? " disabled" : "") + ">Claim cashback</button></div></article>";
+  }
+
+  function storeShopsHtml() {
+    const shops = S.store.shops || [];
+    return '<p class="muted small">Shop par ja kar khareedari karo, phir yahan claim submit karo. ' +
+      "Cashback admin approval ke baad balance mein milega.</p>" +
+      '<section class="list">' +
+      (shops.length ? shops.map(shopCardHtml).join("")
+        : '<div class="card empty">Abhi koi shop nahi hai. Jab admin shops lagayega, woh yahan nazar aayen gi.</div>') +
+      "</section>";
+  }
+
+  function myStoreHtml() {
+    const orders = S.store.orders || [];
+    const claims = S.store.claims || [];
+    const filter = S.myStoreFilter;
+    const counts = { all: orders.length + claims.length, pending: 0, approved: 0, rejected: 0 };
+    [...orders, ...claims].forEach((x) => {
+      const k = String(x.status || "").toLowerCase();
+      if (k in counts) counts[k]++;
+    });
+    const show = (x) => filter === "all" || String(x.status || "").toLowerCase() === filter;
+    const orderRows = orders.filter(show).map((o) =>
+      '<article class="card"><div class="row spread"><strong>\u{1F6CD} ' + esc(o.productName || "Order") +
+      "</strong>" + statusPill(o.status) + "</div>" +
+      '<div class="small muted">Price ' + money2(o.price) + " · Cashback +" + money2(o.cashback) +
+      " (" + esc(o.cashbackPct) + "%) · " + esc(fmtDate(o.createdAt)) + "</div>" +
+      (String(o.status).toLowerCase() === "pending"
+        ? '<div class="small muted">Cashback admin approval ke baad milega.</div>' : "") +
+      "</article>").join("");
+    const claimRows = claims.filter(show).map((c) =>
+      '<article class="card"><div class="row spread"><strong>\u{1F3EC} ' + esc(c.shopName || "Shop") +
+      "</strong>" + statusPill(c.status) + "</div>" +
+      '<div class="small muted">Order ' + money2(c.amount) + " · Cashback +" + money2(c.cashback) +
+      " (" + esc(c.cashbackPct) + "%) · " + esc(fmtDate(c.createdAt)) + "</div>" +
+      (c.orderRef ? '<div class="small">Order ID: ' + esc(c.orderRef) + "</div>" : "") +
+      (c.screenshotUrl ? '<img class="thumb" alt="Claim screenshot" src="' + esc(c.screenshotUrl) + '" />' : "") +
+      "</article>").join("");
+    return chipsHtml("my-store", [
+        ["all", "All", counts.all], ["pending", "Pending", counts.pending],
+        ["approved", "Approved", counts.approved], ["rejected", "Rejected", counts.rejected],
+      ], filter) +
+      '<section class="list" style="margin-top:10px">' +
+      (orderRows + claimRows ||
+        '<div class="card empty">Abhi koi order ya cashback claim nahi hai.</div>') +
+      "</section>";
+  }
+
   function storeView() {
-    const cats = [
-      ["all", "All"], ["mobile", "Mobile"], ["fashion", "Fashion"],
-      ["home", "Home"], ["electronics", "Electronics"],
-    ];
+    const t = cashbackTotals();
+    let body = "";
+    if (!S.store.loaded) {
+      body = '<div class="card empty">Store load ho raha hai…</div>';
+    } else if (S.store.error) {
+      body = '<div class="card"><div class="error">' + esc(S.store.error) + "</div>" +
+        '<button class="btn secondary block" data-action="store-reload">Dobara try karo</button></div>';
+    } else if (S.storeTab === "shops") body = storeShopsHtml();
+    else if (S.storeTab === "mine") body = myStoreHtml();
+    else body = storeProductsHtml();
     return (
       '<section class="card store-banner"><h2>\u{1F6CD} Store — Cashback</h2>' +
-        '<p class="small" style="margin:0">Yahan shopping karne par tumhein <strong>cashback</strong> milega — ' +
+        '<p class="small" style="margin:0">Yahan shopping karne par <strong>cashback</strong> milega — ' +
         "khareedari ki raqam ka kuch hissa wapas tumhare balance mein. " +
-        "Products abhi lagaye ja rahe hain, store jald khulega.</p></section>" +
+        "Cashback admin approval ke baad milega.</p></section>" +
       '<section class="card"><div class="earn-grid">' +
         '<div><div class="earn-head">Cashback earned</div>' +
-          '<div class="store-amt">' + money2(0) + "</div></div>" +
+          '<div class="store-amt">' + money2(t.earned) + "</div></div>" +
         '<div><div class="earn-head">Pending</div>' +
-          '<div class="store-amt">' + money2(0) + "</div></div>" +
+          '<div class="store-amt">' + money2(t.pending) + "</div></div>" +
       "</div></section>" +
-      "<section>" + chipsHtml("store", cats, S.storeCategory) + "</section>" +
-      '<section class="store-grid">' +
-        '<div class="card empty store-empty"><div class="store-empty-ico">\u{1F6CD}</div>' +
-        "<strong>Products coming soon</strong>" +
-        '<p class="small muted" style="margin:6px 0 0">Abhi koi product nahi hai. ' +
-        "Jab products aayen ge, woh yahan nazar aayen ge aur har khareedari par cashback milega.</p></div>" +
-      "</section>"
+      "<section>" + chipsHtml("store-tab", [
+        ["products", "Store"], ["shops", "Shops"], ["mine", "My orders/claims"],
+      ], S.storeTab) + "</section>" +
+      body
     );
   }
+
+  function buySheetHtml() {
+    const p = (S.store.products || []).find((x) => x.id === S.sheet.id);
+    if (!p) return '<div class="card empty">Product nahi mila.</div>';
+    const cb = storeCashback(p.price, p.cashbackPct);
+    const balance = Number((S.profile || {}).mainBalance) || 0;
+    const after = round2(balance - (Number(p.price) || 0));
+    return "<h2>Buy confirm karo</h2>" +
+      '<section class="sg-section">' + sgHead("Order detail") +
+      '<div class="row spread earn-row"><span>' + esc(p.name) + "</span><strong>" + money2(p.price) + "</strong></div>" +
+      '<div class="row spread earn-row"><span>Cashback (' + esc(p.cashbackPct) + "%)</span>" +
+      '<span class="earn-amt">+' + money2(cb) + "</span></div>" +
+      '<div class="row spread earn-row"><span>Balance abhi</span><span>' + money2(balance) + "</span></div>" +
+      '<div class="row spread earn-row"><span>Buy ke baad balance</span><span>' + money2(after) + "</span></div>" +
+      '<p class="muted small">Price abhi balance se kategi. Cashback ' + money2(cb) +
+      " admin approval ke baad milega. Order reject ho to poori price wapas mil jayegi.</p>" +
+      (after < 0 ? '<div class="error">Balance kam hai — pehle deposit karo.</div>' : "") +
+      "</section>" +
+      '<div class="row" style="margin-top:16px">' +
+      '<button class="btn ghost" data-action="close-sheet" style="flex:1">CANCEL</button>' +
+      '<button class="btn" data-action="store-buy-confirm" data-id="' + esc(p.id) +
+      '" style="flex:1;background:var(--green);color:#fff"' +
+      (S.busy || after < 0 ? " disabled" : "") + ">Buy — " + money2(p.price) + "</button></div>";
+  }
+
+  function claimSheetHtml() {
+    const shops = S.store.shops || [];
+    const sel = S.sheet.id || (shops[0] && shops[0].id) || "";
+    const shop = shops.find((x) => x.id === sel);
+    return "<h2>Claim cashback</h2>" +
+      '<section class="sg-section">' + sgHead("Claim detail") +
+      '<label class="field">Shop<select id="claim-shop">' +
+      shops.map((sh) => '<option value="' + esc(sh.id) + '"' +
+        (sh.id === sel ? " selected" : "") + ">" + esc(sh.name) + " — " +
+        esc(sh.cashbackPct) + "% cashback</option>").join("") + "</select></label>" +
+      '<label class="field">Order amount (USD)<input type="number" id="claim-amount" min="0" step="0.01" inputmode="decimal" placeholder="50" /></label>' +
+      '<div class="small muted" id="claim-preview">' +
+      (shop ? "Cashback: order amount ka " + esc(shop.cashbackPct) + "% milega (admin approval ke baad)." : "") +
+      "</div>" +
+      '<label class="field">Order ID / text proof<input type="text" id="claim-ref" placeholder="Order ID likho" /></label>' +
+      '<label class="field">Screenshot (optional)<input type="file" id="claim-file" accept="image/*" /></label>' +
+      '<span id="claim-preview-img"></span>' +
+      '<p class="muted small">Order ID/text ya screenshot — ek zaroor do. Cashback admin approval ke baad balance mein milega.</p>' +
+      "</section>" +
+      '<div class="row" style="margin-top:16px">' +
+      '<button class="btn ghost" data-action="close-sheet" style="flex:1">CANCEL</button>' +
+      '<button class="btn" data-action="store-claim-submit" style="flex:1;background:var(--green);color:#fff"' +
+      (S.busy ? " disabled" : "") + ">SUBMIT CLAIM</button></div>";
+  }
+
+  async function storeBuy(productId) {
+    if (S.busy) return;
+    S.busy = true; render();
+    try {
+      const clientRequestId = Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+      const data = await apiPost("/api/store/buy", { productId, clientRequestId });
+      S.sheet = null;
+      S.storeTab = "mine";
+      toast("Order ho gaya — cashback admin approval ke baad milega.");
+      await loadAll();
+      if (data && data.order) { /* state refresh ho gaya loadAll se */ }
+    } catch (err) {
+      toast((err && err.message) || "Order nahi ho saka.");
+    } finally {
+      S.busy = false; render();
+    }
+  }
+
+  async function storeClaimSubmit() {
+    if (S.busy) return;
+    const shopId = ((document.getElementById("claim-shop") || {}).value || "");
+    const amount = Number((document.getElementById("claim-amount") || {}).value);
+    const orderRef = ((document.getElementById("claim-ref") || {}).value || "").trim();
+    const fileInput = document.getElementById("claim-file");
+    const file = fileInput && fileInput.files && fileInput.files[0];
+    if (!shopId) return toast("Shop choose karo.");
+    if (!(amount > 0)) return toast("Order amount sahi likho.");
+    if (amount > 10000) return toast("Order amount $10,000 tak ho sakta hai.");
+    if (!orderRef && !file) return toast("Order ID/text proof ya screenshot zaroor do.");
+    S.busy = true; render();
+    try {
+      const screenshotUrl = file ? await fileToDataUrl(file) : "";
+      await apiPost("/api/store/claim", { shopId, amount, orderRef, screenshotUrl });
+      S.sheet = null;
+      S.storeTab = "mine";
+      toast("Claim submit ho gaya — cashback admin approval ke baad milega.");
+      await loadAll();
+    } catch (err) {
+      toast((err && err.message) || "Claim submit nahi ho saka.");
+    } finally {
+      S.busy = false; render();
+    }
+  }
+
+  // ------------------------------------------------------- admin store UI
+  function storeCatOptionsHtml(sel) {
+    return STORE_CATS.filter(([v]) => v !== "all").map(([v, l]) =>
+      '<option value="' + v + '"' + (sel === v ? " selected" : "") + ">" + l + "</option>"
+    ).join("");
+  }
+
+  function adminStoreHtml() {
+    if (!S.adminStore.loaded) {
+      return '<div class="card empty">Store data load ho raha hai… ' +
+        '<button class="btn secondary small-btn" data-action="store-reload">Load karo</button></div>';
+    }
+    if (S.adminStore.error) {
+      return '<div class="card"><div class="error">' + esc(S.adminStore.error) + "</div>" +
+        '<button class="btn secondary block" data-action="store-reload">Dobara try karo</button></div>';
+    }
+    const tab = S.adminStoreTab;
+    const pendingOrders = S.adminStore.orders.filter((o) => String(o.status).toLowerCase() === "pending").length;
+    const pendingClaims = S.adminStore.claims.filter((c) => String(c.status).toLowerCase() === "pending").length;
+    let body = "";
+    if (tab === "shops") body = adminShopsHtml();
+    else if (tab === "orders") body = adminStoreReviewHtml("order");
+    else if (tab === "claims") body = adminStoreReviewHtml("claim");
+    else body = adminProductsHtml();
+    return "<section>" + chipsHtml("admin-store-tab", [
+        ["products", "Products", S.adminStore.products.length],
+        ["shops", "Shops", S.adminStore.shops.length],
+        ["orders", "Orders", pendingOrders],
+        ["claims", "Cashback claims", pendingClaims],
+      ], tab) + "</section>" + body;
+  }
+
+  function adminProductsHtml() {
+    const rows = S.adminStore.products.map((p) =>
+      '<article class="card"><div class="row spread" style="align-items:flex-start">' +
+      "<span><strong>" + esc(p.name) + "</strong>" +
+      '<div class="small muted">' + money2(p.price) + " · " + esc(p.cashbackPct) + "% cashback (+" +
+      money2(storeCashback(p.price, p.cashbackPct)) + ") · " + storeCatLabel(p.category) +
+      " · Stock: " + (p.stock === null || p.stock === undefined ? "unlimited" : esc(p.stock)) +
+      (p.active === false ? " · Hidden" : "") + "</div></span>" +
+      (p.imageUrl ? '<img class="shop-logo" alt="" src="' + esc(p.imageUrl) + '" />' : "") + "</div>" +
+      '<div class="row" style="margin-top:10px">' +
+      '<button class="btn secondary small-btn" data-action="store-product-edit" data-id="' + esc(p.id) + '">Edit</button>' +
+      '<button class="btn ghost small-btn danger-text" data-action="store-delete" data-kind="product" data-id="' +
+      esc(p.id) + '">Delete</button></div></article>').join("");
+    return '<section class="action-row"><button class="btn" data-action="store-product-new">+ Add product</button></section>' +
+      '<section class="list">' + (rows || '<div class="card empty">Abhi koi product nahi — "+ Add product" se pehla lagao.</div>') + "</section>";
+  }
+
+  function adminShopsHtml() {
+    const rows = S.adminStore.shops.map((sh) =>
+      '<article class="card"><div class="row spread" style="align-items:flex-start">' +
+      "<span><strong>" + esc(sh.name) + "</strong>" +
+      '<div class="small muted">' + esc(sh.cashbackPct) + "% cashback · " + storeCatLabel(sh.category) +
+      (sh.active === false ? " · Hidden" : "") + "</div>" +
+      '<div class="small mono">' + esc(sh.url) + "</div></span>" +
+      (sh.imageUrl ? '<img class="shop-logo" alt="" src="' + esc(sh.imageUrl) + '" />' : "") + "</div>" +
+      '<div class="row" style="margin-top:10px">' +
+      '<button class="btn secondary small-btn" data-action="store-shop-edit" data-id="' + esc(sh.id) + '">Edit</button>' +
+      '<button class="btn ghost small-btn danger-text" data-action="store-delete" data-kind="shop" data-id="' +
+      esc(sh.id) + '">Delete</button></div></article>').join("");
+    return '<section class="action-row"><button class="btn" data-action="store-shop-new">+ Add shop</button></section>' +
+      '<section class="list">' + (rows || '<div class="card empty">Abhi koi shop nahi — "+ Add shop" se pehli lagao.</div>') + "</section>";
+  }
+
+  function adminStoreReviewHtml(kind) {
+    const list = kind === "order" ? S.adminStore.orders : S.adminStore.claims;
+    const filter = kind === "order" ? S.adminOrderFilter : S.adminClaimFilter;
+    const rows = list
+      .filter((x) => filter === "all" || String(x.status).toLowerCase() === filter)
+      .map((x) => {
+        const pending = String(x.status).toLowerCase() === "pending";
+        const title = kind === "order" ? (x.productName || "Order") : (x.shopName || "Shop");
+        const detail = kind === "order"
+          ? "Price " + money2(x.price) + " · Cashback +" + money2(x.cashback) + " (" + esc(x.cashbackPct) + "%)"
+          : "Order " + money2(x.amount) + " · Cashback +" + money2(x.cashback) + " (" + esc(x.cashbackPct) + "%)";
+        return '<article class="card"><div class="row spread"><strong>' + esc(title) + "</strong>" +
+          statusPill(x.status) + "</div>" +
+          '<div class="small muted">' + esc([x.userName, x.userEmail].filter(Boolean).join(" · ") || x.uid) +
+          " · " + esc(fmtDate(x.createdAt)) + "</div>" +
+          '<div class="small">' + detail + "</div>" +
+          (x.orderRef ? '<div class="small">Order ID: ' + esc(x.orderRef) + "</div>" : "") +
+          (x.screenshotUrl ? '<img class="thumb review-thumb" alt="Claim screenshot" src="' + esc(x.screenshotUrl) + '" />' : "") +
+          (pending
+            ? '<div class="row" style="margin-top:10px">' +
+              '<button class="btn ghost" data-action="store-review" data-kind="' + kind + '" data-id="' + esc(x.id) +
+              '" data-decision="reject" style="flex:1"' + (S.busy ? " disabled" : "") + ">Reject</button>" +
+              '<button class="btn success-btn" data-action="store-review" data-kind="' + kind + '" data-id="' + esc(x.id) +
+              '" data-decision="approve" style="flex:1"' + (S.busy ? " disabled" : "") + ">Approve</button></div>"
+            : "") +
+          "</article>";
+      }).join("");
+    return reviewChipsHtml(kind === "order" ? "admin-order" : "admin-claim", list, filter) +
+      '<section class="list" style="margin-top:10px">' +
+      (rows || '<div class="card empty">Is filter mein kuch nahi hai.</div>') + "</section>";
+  }
+
+  function productFormSheetHtml() {
+    const p = S.sheet.id
+      ? (S.adminStore.products.find((x) => x.id === S.sheet.id) || {}) : {};
+    return "<h2>" + (S.sheet.id ? "Edit product" : "Add product") + "</h2>" +
+      '<section class="sg-section">' + sgHead("Product detail") +
+      '<label class="field">Name<input type="text" id="sp-name" value="' + esc(p.name || "") + '" placeholder="Product name" /></label>' +
+      '<label class="field">Price (USD)<input type="number" id="sp-price" min="0" step="0.01" inputmode="decimal" value="' +
+      esc(p.price != null ? p.price : "") + '" placeholder="10" /></label>' +
+      '<label class="field">Cashback %<input type="number" id="sp-pct" min="0" max="100" step="0.01" inputmode="decimal" value="' +
+      esc(p.cashbackPct != null ? p.cashbackPct : "") + '" placeholder="5" /></label>' +
+      '<label class="field">Category<select id="sp-category">' + storeCatOptionsHtml(p.category || "other") + "</select></label>" +
+      '<label class="field">Image URL (optional, https)<input type="url" id="sp-image" value="' + esc(p.imageUrl || "") + '" placeholder="https://…" /></label>' +
+      '<label class="field">Description (optional)<textarea id="sp-desc" placeholder="Product ki detail">' + esc(p.description || "") + "</textarea></label>" +
+      '<label class="field">Stock (khaali = unlimited)<input type="number" id="sp-stock" min="0" step="1" inputmode="numeric" value="' +
+      esc(p.stock != null ? p.stock : "") + '" placeholder="Unlimited" /></label>' +
+      '<label class="field row" style="align-items:center;gap:8px"><input type="checkbox" id="sp-active"' +
+      (p.active === false ? "" : " checked") + " /> Active (users ko dikhe)</label>" +
+      "</section>" +
+      '<div class="row" style="margin-top:16px">' +
+      '<button class="btn ghost" data-action="close-sheet" style="flex:1">CANCEL</button>' +
+      '<button class="btn" data-action="store-product-save" data-id="' + esc(S.sheet.id || "") +
+      '" style="flex:1"' + (S.busy ? " disabled" : "") + ">Save product</button></div>";
+  }
+
+  function shopFormSheetHtml() {
+    const sh = S.sheet.id
+      ? (S.adminStore.shops.find((x) => x.id === S.sheet.id) || {}) : {};
+    return "<h2>" + (S.sheet.id ? "Edit shop" : "Add shop") + "</h2>" +
+      '<section class="sg-section">' + sgHead("Shop detail") +
+      '<label class="field">Name<input type="text" id="ss-name" value="' + esc(sh.name || "") + '" placeholder="Shop name" /></label>' +
+      '<label class="field">Shop link (https)<input type="url" id="ss-url" value="' + esc(sh.url || "") + '" placeholder="https://shop.example.com" /></label>' +
+      '<label class="field">Cashback %<input type="number" id="ss-pct" min="0" max="100" step="0.01" inputmode="decimal" value="' +
+      esc(sh.cashbackPct != null ? sh.cashbackPct : "") + '" placeholder="5" /></label>' +
+      '<label class="field">Category<select id="ss-category">' + storeCatOptionsHtml(sh.category || "other") + "</select></label>" +
+      '<label class="field">Logo URL (optional, https)<input type="url" id="ss-image" value="' + esc(sh.imageUrl || "") + '" placeholder="https://…" /></label>' +
+      '<label class="field row" style="align-items:center;gap:8px"><input type="checkbox" id="ss-active"' +
+      (sh.active === false ? "" : " checked") + " /> Active (users ko dikhe)</label>" +
+      "</section>" +
+      '<div class="row" style="margin-top:16px">' +
+      '<button class="btn ghost" data-action="close-sheet" style="flex:1">CANCEL</button>' +
+      '<button class="btn" data-action="store-shop-save" data-id="' + esc(S.sheet.id || "") +
+      '" style="flex:1"' + (S.busy ? " disabled" : "") + ">Save shop</button></div>";
+  }
+
+  const fieldVal = (id) => ((document.getElementById(id) || {}).value || "").trim();
+
+  async function storeProductSave(id) {
+    if (S.busy) return;
+    const stockRaw = fieldVal("sp-stock");
+    const body = {
+      id: id || undefined,
+      name: fieldVal("sp-name"),
+      price: Number(fieldVal("sp-price")),
+      cashbackPct: Number(fieldVal("sp-pct")),
+      category: fieldVal("sp-category"),
+      imageUrl: fieldVal("sp-image"),
+      description: fieldVal("sp-desc"),
+      stock: stockRaw === "" ? null : Number(stockRaw),
+      active: !!((document.getElementById("sp-active") || {}).checked),
+    };
+    S.busy = true; render();
+    try {
+      await apiPost("/api/store/admin/product", body);
+      S.sheet = null;
+      toast("Product save ho gaya.");
+      await loadAll();
+    } catch (err) {
+      toast((err && err.message) || "Product save nahi ho saka.");
+    } finally { S.busy = false; render(); }
+  }
+
+  async function storeShopSave(id) {
+    if (S.busy) return;
+    const body = {
+      id: id || undefined,
+      name: fieldVal("ss-name"),
+      url: fieldVal("ss-url"),
+      cashbackPct: Number(fieldVal("ss-pct")),
+      category: fieldVal("ss-category"),
+      imageUrl: fieldVal("ss-image"),
+      active: !!((document.getElementById("ss-active") || {}).checked),
+    };
+    S.busy = true; render();
+    try {
+      await apiPost("/api/store/admin/shop", body);
+      S.sheet = null;
+      toast("Shop save ho gayi.");
+      await loadAll();
+    } catch (err) {
+      toast((err && err.message) || "Shop save nahi ho saki.");
+    } finally { S.busy = false; render(); }
+  }
+
+  async function storeReview(kind, id, decision) {
+    if (S.busy) return;
+    S.busy = true; render();
+    try {
+      const data = await apiPost("/api/store/admin/review", { kind, id, decision });
+      toast(decision === "approve"
+        ? "Approve ho gaya — cashback " + money2(data.cashback) + " user ko mil gaya."
+        : kind === "order"
+          ? "Order reject — " + money2(data.refunded) + " user ko refund ho gaya."
+          : "Claim reject ho gaya.");
+      await loadAll();
+    } catch (err) {
+      apiErrorToast(err, "Review nahi ho saka.");
+    } finally { S.busy = false; render(); }
+  }
+
 
   function walletView() {
     const p = S.profile || {};
@@ -1266,7 +1774,7 @@
     const sections = [
       ["review", "Review queues"], ["post", "Post a Task"], ["jobs", "My Jobs"],
       ["templates", "Templates"], ["proofs", "All submissions/Proofs"],
-      ["users", "Users"], ["settings", "Settings"], ["announcement", "Announcement"],
+      ["users", "Users"], ["store", "Store"], ["settings", "Settings"], ["announcement", "Announcement"],
     ];
     const chips = '<div class="chips section-chips">' + sections.map(([id, label]) =>
       '<button type="button" class="chip' + (S.adminSection === id ? " active" : "") +
@@ -1280,6 +1788,7 @@
     else if (S.adminSection === "templates") body = templatesHtml();
     else if (S.adminSection === "proofs") body = allSubmissionsHtml();
     else if (S.adminSection === "users") body = usersHtml();
+    else if (S.adminSection === "store") body = adminStoreHtml();
     else if (S.adminSection === "settings") body = settingsHtml();
     else if (S.adminSection === "announcement") body = announcementHtml();
     else body = reviewQueuesHtml();
@@ -2488,6 +2997,10 @@
     else if (S.sheet.type === "upgrade-first") inner = upgradeFirstSheetHtml();
     else if (S.sheet.type === "edit-job") inner = editJobSheetHtml();
     else if (S.sheet.type === "confirm") inner = confirmSheetHtml();
+    else if (S.sheet.type === "store-buy") inner = buySheetHtml();
+    else if (S.sheet.type === "store-claim") inner = claimSheetHtml();
+    else if (S.sheet.type === "store-product-form") inner = productFormSheetHtml();
+    else if (S.sheet.type === "store-shop-form") inner = shopFormSheetHtml();
     return '<div class="overlay" data-action="overlay"><div class="sheet">' + inner + "</div></div>";
   }
 
@@ -2558,6 +3071,11 @@
       if (kind === "staff-withdrawal") S.staffWdFilter = value;
       if (kind === "all-subs") S.allSubsFilter = value;
       if (kind === "users") S.usersFilter = value;
+      if (kind === "store-tab") S.storeTab = value;
+      if (kind === "my-store") S.myStoreFilter = value;
+      if (kind === "admin-store-tab") S.adminStoreTab = value;
+      if (kind === "admin-order") S.adminOrderFilter = value;
+      if (kind === "admin-claim") S.adminClaimFilter = value;
       return render();
     }
     if (action === "open-task") {
@@ -2624,7 +3142,34 @@
     if (action === "usdt-verify-deposit") return usdtVerifyDeposit();
     // ---- Phase 2 actions ----
     if (action === "page-back") { S.page = null; return render(); }
-    if (action === "open-store") { S.page = { name: "store" }; S.menuOpen = false; return render(); }
+    if (action === "open-store") {
+      S.page = { name: "store" }; S.menuOpen = false; render();
+      await loadStore(); return render();
+    }
+    if (action === "store-reload") { await loadStore(); return render(); }
+    if (action === "store-buy-open") { S.sheet = { type: "store-buy", id: el.dataset.id }; return render(); }
+    if (action === "store-buy-confirm") return storeBuy(el.dataset.id);
+    if (action === "store-claim-open") { S.sheet = { type: "store-claim", id: el.dataset.id }; return render(); }
+    if (action === "store-claim-submit") return storeClaimSubmit();
+    if (action === "store-product-new") { S.sheet = { type: "store-product-form", id: "" }; return render(); }
+    if (action === "store-product-edit") { S.sheet = { type: "store-product-form", id: el.dataset.id }; return render(); }
+    if (action === "store-product-save") return storeProductSave(el.dataset.id);
+    if (action === "store-shop-new") { S.sheet = { type: "store-shop-form", id: "" }; return render(); }
+    if (action === "store-shop-edit") { S.sheet = { type: "store-shop-form", id: el.dataset.id }; return render(); }
+    if (action === "store-shop-save") return storeShopSave(el.dataset.id);
+    if (action === "store-review") return storeReview(el.dataset.kind, el.dataset.id, el.dataset.decision);
+    if (action === "store-delete") {
+      const kind = el.dataset.kind;
+      const item = (kind === "product" ? S.adminStore.products : S.adminStore.shops)
+        .find((x) => x.id === el.dataset.id) || {};
+      S.sheet = {
+        type: "confirm",
+        title: kind === "product" ? "Delete product?" : "Delete shop?",
+        message: '"' + (item.name || "Item") + '" delete ho jayega. Purane orders/claims par asar nahi hoga.',
+        confirmLabel: "Delete", confirmAction: "store-delete", id: el.dataset.id, kind,
+      };
+      return render();
+    }
     if (action === "open-post") {
       const kind = el.dataset.kind === "admin" ? "admin" : "poster";
       return openPostForm(kind === "admin" ? "post-admin" : "post-poster", kind);
@@ -2640,6 +3185,7 @@
       if (sec === "post") { S.draft = blankDraft("post-admin", "admin"); }
       if (sec === "jobs") { S.jobsKind = "admin"; resetJobFilters(); }
       if (sec === "templates") { S.templatesContext = "admin"; S.templateSearch = ""; S.templateSort = "updated"; }
+      if (sec === "store") { render(); await loadStore(); return render(); }
       return render();
     }
     if (action === "add-step") {
@@ -2742,6 +3288,17 @@
       S.sheet = null;
       if (sheet.confirmAction === "close") return closeOrDeleteJob(sheet.id, false);
       if (sheet.confirmAction === "delete") return closeOrDeleteJob(sheet.id, true);
+      if (sheet.confirmAction === "store-delete") {
+        if (S.busy) return;
+        S.busy = true; render();
+        try {
+          await apiPost("/api/store/admin/delete", { kind: sheet.kind, id: sheet.id });
+          toast("Delete ho gaya.");
+          await loadAll();
+        } catch (err) { toast((err && err.message) || "Delete nahi ho saka."); }
+        finally { S.busy = false; render(); }
+        return;
+      }
       if (sheet.confirmAction === "delete-template") {
         if (S.busy) return;
         S.busy = true; render();
@@ -2805,6 +3362,30 @@
       if (list) list.innerHTML = templatesListHtml();
       return;
     }
+    if (el.id === "store-search") {
+      S.storeSearch = el.value;
+      const list = document.getElementById("store-products-list");
+      if (list) {
+        const wrap = document.createElement("div");
+        wrap.innerHTML = storeProductsHtml();
+        const fresh = wrap.querySelector("#store-products-list");
+        if (fresh) list.innerHTML = fresh.innerHTML;
+      }
+      return;
+    }
+    if (el.id === "claim-amount" || el.id === "claim-shop") {
+      const shop = (S.store.shops || []).find((x) => x.id ===
+        ((document.getElementById("claim-shop") || {}).value || ""));
+      const amount = Number((document.getElementById("claim-amount") || {}).value) || 0;
+      const preview = document.getElementById("claim-preview");
+      if (preview && shop) {
+        preview.textContent = amount > 0
+          ? "Cashback milega: " + money2(storeCashback(amount, shop.cashbackPct)) +
+            " (" + shop.cashbackPct + "%, admin approval ke baad)."
+          : "Cashback: order amount ka " + shop.cashbackPct + "% milega (admin approval ke baad).";
+      }
+      return;
+    }
     if (el.id === "users-search") {
       S.usersSearch = el.value;
       const list = document.getElementById("users-list");
@@ -2848,6 +3429,19 @@
         return;
       }
       if (el.dataset.draftCheck) { S.draft[el.dataset.draftCheck] = !!el.checked; return; }
+    }
+    if (el.id === "claim-file") {
+      const file = el.files && el.files[0];
+      const slot = document.getElementById("claim-preview-img");
+      if (slot && file) {
+        slot.innerHTML = '<img class="thumb" alt="Selected screenshot" src="' +
+          URL.createObjectURL(file) + '" />';
+      }
+      return;
+    }
+    if (el.id === "claim-shop") {
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      return;
     }
     const m = /^proof-file-(\d+)$/.exec(ev.target.id || "");
     if (!m) return;

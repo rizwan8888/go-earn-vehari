@@ -32,6 +32,7 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 
 app.disable("x-powered-by");
+app.use("/api/store/claim", express.json({ limit: "1.2mb" })); // claim screenshot data URL
 app.use(express.json({ limit: "64kb" }));
 // Malformed JSON body -> 400 JSON (never Express's default HTML error page).
 app.use((err, req, res, next) => {
@@ -1003,6 +1004,495 @@ async function flushPushQueue(admin, db, pushQueue) {
     await sendPushToUser(admin, db, item.uid, item.title, item.message);
   }
 }
+
+// ---------------------------------------------------------------------------
+// Store + cashback (in-app products + external shops)
+//
+// All store data lives in server-only collections (store_products,
+// store_shops, store_orders, cashback_claims) accessed via firebase-admin,
+// so no Firestore Rules republish is needed. Buy: price debited from
+// mainBalance in a transaction, order pending; cashback credited ONLY on
+// admin approval; reject refunds full price + restores stock. External
+// shop claim: server computes cashback from shop % (client amount is the
+// order total only, capped); admin approval credits. Every review is
+// idempotent: non-pending records are never paid/refunded twice.
+// ---------------------------------------------------------------------------
+
+const STORE_CATEGORIES = ["mobile", "fashion", "home", "electronics", "other"];
+const STORE_MAX_CLAIM_AMOUNT = 10000;
+
+function storeCategory(value) {
+  const c = String(value || "").trim().toLowerCase();
+  return STORE_CATEGORIES.includes(c) ? c : null;
+}
+function cashbackFor(amount, pct) {
+  return round2((round2(amount) * Number(pct || 0)) / 100);
+}
+function validHttpsUrl(value, maxLen) {
+  if (!isNonEmptyString(value) || value.trim().length > (maxLen || 500)) return false;
+  try {
+    return new URL(value.trim()).protocol === "https:";
+  } catch (err) {
+    return false;
+  }
+}
+function cleanText(value, maxLen) {
+  return typeof value === "string" ? value.trim().slice(0, maxLen) : "";
+}
+function tsMillis(value) {
+  if (!value) return 0;
+  if (typeof value.toMillis === "function") return value.toMillis();
+  if (typeof value === "number") return value;
+  if (value.seconds) return value.seconds * 1000;
+  const t = Date.parse(value);
+  return isNaN(t) ? 0 : t;
+}
+function storeDocOut(doc) {
+  const d = doc.data() || {};
+  return {
+    id: doc.id,
+    ...d,
+    createdAt: tsMillis(d.createdAt) || null,
+    updatedAt: tsMillis(d.updatedAt) || null,
+    reviewedAt: tsMillis(d.reviewedAt) || null,
+  };
+}
+async function requireStoreAdmin(db, uid) {
+  const snap = await db.collection("users").doc(uid).get();
+  if (!snap.exists || snap.data().isAdmin !== true) {
+    throw new ApiError(403, "Sirf admin ye kar sakta hai.", "admin-only");
+  }
+  return snap.data();
+}
+function validateProductBody(body) {
+  const name = cleanText(body && body.name, 120);
+  const price = round2(Number(body && body.price));
+  const cashbackPct = Number(body && body.cashbackPct);
+  const category = storeCategory(body && body.category);
+  const imageUrl = cleanText(body && body.imageUrl, 500);
+  const description = cleanText(body && body.description, 1000);
+  let stock = null;
+  if (body && body.stock !== null && body.stock !== undefined && body.stock !== "") {
+    stock = Number(body.stock);
+    if (!Number.isInteger(stock) || stock < 0 || stock > 1000000) {
+      throw new ApiError(400, "Stock sahi likho (0 ya zyada, ya khaali = unlimited).");
+    }
+  }
+  if (!name) throw new ApiError(400, "Product ka naam likho.");
+  if (!(price > 0) || price > 100000) throw new ApiError(400, "Price $0 se zyada likho.");
+  if (!Number.isFinite(cashbackPct) || cashbackPct < 0 || cashbackPct > 100) {
+    throw new ApiError(400, "Cashback % 0 se 100 ke darmiyan likho.");
+  }
+  if (!category) throw new ApiError(400, "Category choose karo.");
+  if (imageUrl && !validHttpsUrl(imageUrl)) {
+    throw new ApiError(400, "Image URL https:// se shuru hona chahiye, ya khaali chhor do.");
+  }
+  return {
+    name, price, cashbackPct: round2(cashbackPct), category, imageUrl,
+    description, stock, active: !(body && body.active === false),
+  };
+}
+function validateShopBody(body) {
+  const name = cleanText(body && body.name, 120);
+  const url = cleanText(body && body.url, 500);
+  const cashbackPct = Number(body && body.cashbackPct);
+  const category = storeCategory(body && body.category);
+  const imageUrl = cleanText(body && body.imageUrl, 500);
+  if (!name) throw new ApiError(400, "Shop ka naam likho.");
+  if (!validHttpsUrl(url)) throw new ApiError(400, "Shop link https:// wala sahi link likho.");
+  if (!Number.isFinite(cashbackPct) || cashbackPct < 0 || cashbackPct > 100) {
+    throw new ApiError(400, "Cashback % 0 se 100 ke darmiyan likho.");
+  }
+  if (!category) throw new ApiError(400, "Category choose karo.");
+  if (imageUrl && !validHttpsUrl(imageUrl)) {
+    throw new ApiError(400, "Logo URL https:// se shuru hona chahiye, ya khaali chhor do.");
+  }
+  return {
+    name, url, cashbackPct: round2(cashbackPct), category, imageUrl,
+    active: !(body && body.active === false),
+  };
+}
+
+// GET /api/store/catalog — active products + shops for signed-in users.
+app.get("/api/store/catalog", async (req, res) => {
+  const ctx = requireAdmin(res, "Store");
+  if (!ctx) return;
+  const { admin, db } = ctx;
+  const uid = await authenticate(req, res, admin);
+  if (!uid) return;
+  try {
+    const [products, shops] = await Promise.all([
+      db.collection("store_products").limit(500).get(),
+      db.collection("store_shops").limit(500).get(),
+    ]);
+    const activeOnly = (snap) =>
+      snap.docs.map(storeDocOut).filter((d) => d.active !== false)
+        .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    return res.json({ ok: true, products: activeOnly(products), shops: activeOnly(shops) });
+  } catch (err) {
+    return sendApiError(res, err, "store catalog");
+  }
+});
+
+// GET /api/store/me — own orders + claims (cashback summary client-side).
+app.get("/api/store/me", async (req, res) => {
+  const ctx = requireAdmin(res, "Store");
+  if (!ctx) return;
+  const { admin, db } = ctx;
+  const uid = await authenticate(req, res, admin);
+  if (!uid) return;
+  try {
+    const [orders, claims] = await Promise.all([
+      db.collection("store_orders").where("uid", "==", uid).limit(200).get(),
+      db.collection("cashback_claims").where("uid", "==", uid).limit(200).get(),
+    ]);
+    const newest = (snap) => snap.docs.map(storeDocOut)
+      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    return res.json({ ok: true, orders: newest(orders), claims: newest(claims) });
+  } catch (err) {
+    return sendApiError(res, err, "store me");
+  }
+});
+
+// POST /api/store/buy { productId, clientRequestId? }
+app.post("/api/store/buy", async (req, res) => {
+  const ctx = requireAdmin(res, "Store");
+  if (!ctx) return;
+  const { admin, db } = ctx;
+  const uid = await authenticate(req, res, admin);
+  if (!uid) return;
+  const productId = cleanText(req.body && req.body.productId, 200);
+  const clientRequestId = cleanText(req.body && req.body.clientRequestId, 80)
+    .replace(/[^A-Za-z0-9_-]/g, "");
+  if (!productId) return res.status(400).json({ ok: false, error: "Product choose karo." });
+  const pushQueue = [];
+  try {
+    const result = await db.runTransaction(async (tx) => {
+      const orderRef = clientRequestId
+        ? db.collection("store_orders").doc(uid + "_" + clientRequestId)
+        : db.collection("store_orders").doc();
+      const productRef = db.collection("store_products").doc(productId);
+      const userRef = db.collection("users").doc(uid);
+      const [orderSnap, productSnap, userSnap] = await Promise.all([
+        tx.get(orderRef), tx.get(productRef), tx.get(userRef),
+      ]);
+      if (orderSnap.exists) {
+        return { order: storeDocOut(orderSnap), duplicate: true };
+      }
+      if (!productSnap.exists) throw new ApiError(404, "Product nahi mila.");
+      const product = productSnap.data();
+      if (product.active === false) throw new ApiError(409, "Ye product ab available nahi hai.", "inactive");
+      const price = round2(num(product.price, 0));
+      if (!(price > 0)) throw new ApiError(409, "Product ki price theek nahi hai.");
+      const stock = product.stock === null || product.stock === undefined ? null : Number(product.stock);
+      if (stock !== null && !(stock > 0)) throw new ApiError(409, "Stock khatam ho gaya hai.", "out-of-stock");
+      if (!userSnap.exists) throw new ApiError(404, "Profile nahi mila.");
+      const user = userSnap.data();
+      const balance = round2(num(user.mainBalance, 0));
+      if (balance < price) {
+        throw new ApiError(400,
+          "Balance kam hai — price " + money(price) + " hai, balance " + money(balance) + " hai.",
+          "insufficient-balance");
+      }
+      const cashback = cashbackFor(price, product.cashbackPct);
+      const order = {
+        uid,
+        userName: user.name || "",
+        userEmail: user.email || "",
+        productId,
+        productName: product.name || "",
+        category: product.category || "other",
+        price,
+        cashbackPct: round2(num(product.cashbackPct, 0)),
+        cashback,
+        stockTracked: stock !== null,
+        status: "pending",
+        createdAt: serverTimestamp(admin),
+        updatedAt: serverTimestamp(admin),
+      };
+      tx.update(userRef, {
+        mainBalance: round2(balance - price),
+        updatedAt: serverTimestamp(admin),
+      });
+      if (stock !== null) {
+        tx.update(productRef, { stock: stock - 1, updatedAt: serverTimestamp(admin) });
+      }
+      tx.set(orderRef, order);
+      txNotify(tx, db, admin, uid, "Order placed",
+        '"' + order.productName + '" ka order mil gaya hai. Cashback ' + money(cashback) +
+        " admin approval ke baad balance mein milega.", pushQueue);
+      return { order: { id: orderRef.id, ...order, createdAt: Date.now(), updatedAt: Date.now() } };
+    });
+    await flushPushQueue(admin, db, pushQueue);
+    return res.json({ ok: true, ...result });
+  } catch (err) {
+    return sendApiError(res, err, "store buy");
+  }
+});
+
+// POST /api/store/claim { shopId, amount, orderRef?, screenshotUrl? }
+app.post("/api/store/claim", async (req, res) => {
+  const ctx = requireAdmin(res, "Store");
+  if (!ctx) return;
+  const { admin, db } = ctx;
+  const uid = await authenticate(req, res, admin);
+  if (!uid) return;
+  const shopId = cleanText(req.body && req.body.shopId, 200);
+  const amount = round2(Number(req.body && req.body.amount));
+  const orderRefText = cleanText(req.body && req.body.orderRef, 500);
+  const screenshotUrl = typeof (req.body && req.body.screenshotUrl) === "string"
+    ? req.body.screenshotUrl : "";
+  if (!shopId) return res.status(400).json({ ok: false, error: "Shop choose karo." });
+  if (!(amount > 0) || amount > STORE_MAX_CLAIM_AMOUNT) {
+    return res.status(400).json({
+      ok: false,
+      error: "Order amount $0 se zyada aur " + money(STORE_MAX_CLAIM_AMOUNT) + " tak likho.",
+    });
+  }
+  if (!orderRefText && !screenshotUrl) {
+    return res.status(400).json({ ok: false, error: "Order ID/text proof ya screenshot zaroor do." });
+  }
+  if (screenshotUrl &&
+      (!screenshotUrl.startsWith("data:image/") || screenshotUrl.length > 980000)) {
+    return res.status(400).json({ ok: false, error: "Screenshot theek nahi hai — chhoti image try karo." });
+  }
+  const pushQueue = [];
+  try {
+    const result = await db.runTransaction(async (tx) => {
+      const shopRef = db.collection("store_shops").doc(shopId);
+      const userRef = db.collection("users").doc(uid);
+      const [shopSnap, userSnap] = await Promise.all([tx.get(shopRef), tx.get(userRef)]);
+      if (!shopSnap.exists) throw new ApiError(404, "Shop nahi mili.");
+      const shop = shopSnap.data();
+      if (shop.active === false) throw new ApiError(409, "Ye shop ab available nahi hai.", "inactive");
+      const user = userSnap.exists ? userSnap.data() : {};
+      const cashback = cashbackFor(amount, shop.cashbackPct);
+      const claimRef = db.collection("cashback_claims").doc();
+      const claim = {
+        uid,
+        userName: user.name || "",
+        userEmail: user.email || "",
+        shopId,
+        shopName: shop.name || "",
+        category: shop.category || "other",
+        amount,
+        cashbackPct: round2(num(shop.cashbackPct, 0)),
+        cashback,
+        orderRef: orderRefText,
+        screenshotUrl,
+        status: "pending",
+        createdAt: serverTimestamp(admin),
+        updatedAt: serverTimestamp(admin),
+      };
+      tx.set(claimRef, claim);
+      txNotify(tx, db, admin, uid, "Cashback claim submitted",
+        '"' + claim.shopName + '" ka cashback claim mil gaya hai (' + money(cashback) +
+        "). Admin approval ke baad balance mein milega.", pushQueue);
+      return { claim: { id: claimRef.id, ...claim, createdAt: Date.now(), updatedAt: Date.now() } };
+    });
+    await flushPushQueue(admin, db, pushQueue);
+    return res.json({ ok: true, ...result });
+  } catch (err) {
+    return sendApiError(res, err, "store claim");
+  }
+});
+
+// GET /api/store/admin — all products/shops + review queues (admin only).
+app.get("/api/store/admin", async (req, res) => {
+  const ctx = requireAdmin(res, "Store");
+  if (!ctx) return;
+  const { admin, db } = ctx;
+  const uid = await authenticate(req, res, admin);
+  if (!uid) return;
+  try {
+    await requireStoreAdmin(db, uid);
+    const [products, shops, orders, claims] = await Promise.all([
+      db.collection("store_products").limit(500).get(),
+      db.collection("store_shops").limit(500).get(),
+      db.collection("store_orders").limit(300).get(),
+      db.collection("cashback_claims").limit(300).get(),
+    ]);
+    const newest = (snap) => snap.docs.map(storeDocOut)
+      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    return res.json({
+      ok: true,
+      products: newest(products), shops: newest(shops),
+      orders: newest(orders), claims: newest(claims),
+    });
+  } catch (err) {
+    return sendApiError(res, err, "store admin");
+  }
+});
+
+// POST /api/store/admin/product { id?, name, price, cashbackPct, category,
+//   imageUrl?, description?, stock?, active? } — create or update.
+app.post("/api/store/admin/product", async (req, res) => {
+  const ctx = requireAdmin(res, "Store");
+  if (!ctx) return;
+  const { admin, db } = ctx;
+  const uid = await authenticate(req, res, admin);
+  if (!uid) return;
+  try {
+    await requireStoreAdmin(db, uid);
+    const data = validateProductBody(req.body || {});
+    const id = cleanText(req.body && req.body.id, 200);
+    const ref = id ? db.collection("store_products").doc(id) : db.collection("store_products").doc();
+    if (id) {
+      const snap = await ref.get();
+      if (!snap.exists) throw new ApiError(404, "Product nahi mila.");
+      await ref.update({ ...data, updatedAt: serverTimestamp(admin) });
+    } else {
+      await ref.set({
+        ...data,
+        createdAt: serverTimestamp(admin),
+        updatedAt: serverTimestamp(admin),
+      });
+    }
+    const saved = await ref.get();
+    return res.json({ ok: true, product: storeDocOut(saved) });
+  } catch (err) {
+    return sendApiError(res, err, "store admin product");
+  }
+});
+
+// POST /api/store/admin/shop — create or update (same shape as product).
+app.post("/api/store/admin/shop", async (req, res) => {
+  const ctx = requireAdmin(res, "Store");
+  if (!ctx) return;
+  const { admin, db } = ctx;
+  const uid = await authenticate(req, res, admin);
+  if (!uid) return;
+  try {
+    await requireStoreAdmin(db, uid);
+    const data = validateShopBody(req.body || {});
+    const id = cleanText(req.body && req.body.id, 200);
+    const ref = id ? db.collection("store_shops").doc(id) : db.collection("store_shops").doc();
+    if (id) {
+      const snap = await ref.get();
+      if (!snap.exists) throw new ApiError(404, "Shop nahi mili.");
+      await ref.update({ ...data, updatedAt: serverTimestamp(admin) });
+    } else {
+      await ref.set({
+        ...data,
+        createdAt: serverTimestamp(admin),
+        updatedAt: serverTimestamp(admin),
+      });
+    }
+    const saved = await ref.get();
+    return res.json({ ok: true, shop: storeDocOut(saved) });
+  } catch (err) {
+    return sendApiError(res, err, "store admin shop");
+  }
+});
+
+// POST /api/store/admin/delete { kind: "product"|"shop", id }
+app.post("/api/store/admin/delete", async (req, res) => {
+  const ctx = requireAdmin(res, "Store");
+  if (!ctx) return;
+  const { admin, db } = ctx;
+  const uid = await authenticate(req, res, admin);
+  if (!uid) return;
+  try {
+    await requireStoreAdmin(db, uid);
+    const kind = String((req.body && req.body.kind) || "");
+    const id = cleanText(req.body && req.body.id, 200);
+    if (!["product", "shop"].includes(kind) || !id) {
+      throw new ApiError(400, "Delete ke liye sahi item choose karo.");
+    }
+    const ref = db.collection(kind === "product" ? "store_products" : "store_shops").doc(id);
+    const snap = await ref.get();
+    if (!snap.exists) throw new ApiError(404, "Item nahi mila.");
+    await ref.delete();
+    return res.json({ ok: true, deleted: true });
+  } catch (err) {
+    return sendApiError(res, err, "store admin delete");
+  }
+});
+
+// POST /api/store/admin/review { kind: "order"|"claim", id, decision }
+// Order approve: credit cashback. Order reject: refund price + restore
+// stock. Claim approve: credit cashback. Claim reject: no credit.
+// Idempotent: already-reviewed -> 409, never double credit/refund.
+app.post("/api/store/admin/review", async (req, res) => {
+  const ctx = requireAdmin(res, "Store");
+  if (!ctx) return;
+  const { admin, db } = ctx;
+  const uid = await authenticate(req, res, admin);
+  if (!uid) return;
+  const kind = String((req.body && req.body.kind) || "");
+  const id = cleanText(req.body && req.body.id, 300);
+  const decision = String((req.body && req.body.decision) || "");
+  if (!["order", "claim"].includes(kind) || !id || !["approve", "reject"].includes(decision)) {
+    return res.status(400).json({ ok: false, error: "Review ki details theek nahi hain." });
+  }
+  const pushQueue = [];
+  try {
+    await requireStoreAdmin(db, uid);
+    const result = await db.runTransaction(async (tx) => {
+      const ref = db.collection(kind === "order" ? "store_orders" : "cashback_claims").doc(id);
+      const snap = await tx.get(ref);
+      if (!snap.exists) throw new ApiError(404, kind === "order" ? "Order nahi mila." : "Claim nahi mila.");
+      const item = snap.data();
+      if (String(item.status || "").toLowerCase() !== "pending") {
+        throw new ApiError(409, "Ye pehle hi review ho chuka hai.", "already-reviewed");
+      }
+      const ownerUid = item.uid;
+      const userRef = db.collection("users").doc(ownerUid);
+      const userSnap = await tx.get(userRef);
+      const user = userSnap.exists ? userSnap.data() : {};
+      const balance = round2(num(user.mainBalance, 0));
+      const cashback = round2(num(item.cashback, 0));
+      let productRef = null;
+      let productSnap = null;
+      if (kind === "order" && decision === "reject" && item.stockTracked && item.productId) {
+        productRef = db.collection("store_products").doc(item.productId);
+        productSnap = await tx.get(productRef);
+      }
+      const approved = decision === "approve";
+      let delta = 0;
+      if (approved) delta = cashback;
+      else if (kind === "order") delta = round2(num(item.price, 0));
+      if (delta && userSnap.exists) {
+        tx.update(userRef, {
+          mainBalance: round2(balance + delta),
+          updatedAt: serverTimestamp(admin),
+        });
+      }
+      if (productRef && productSnap && productSnap.exists) {
+        const p = productSnap.data();
+        if (p.stock !== null && p.stock !== undefined) {
+          tx.update(productRef, {
+            stock: Number(p.stock || 0) + 1,
+            updatedAt: serverTimestamp(admin),
+          });
+        }
+      }
+      tx.update(ref, {
+        status: approved ? "approved" : "rejected",
+        reviewedBy: uid,
+        reviewedAt: serverTimestamp(admin),
+        updatedAt: serverTimestamp(admin),
+      });
+      const label = kind === "order" ? (item.productName || "Order") : (item.shopName || "Shop");
+      if (approved) {
+        txNotify(tx, db, admin, ownerUid, "Cashback approved",
+          '"' + label + '" ka cashback ' + money(cashback) + " balance mein add ho gaya hai.", pushQueue);
+      } else if (kind === "order") {
+        txNotify(tx, db, admin, ownerUid, "Order rejected — refund",
+          '"' + label + '" ka order reject ho gaya hai, ' + money(delta) +
+          " balance mein wapas kar diye gaye hain.", pushQueue);
+      } else {
+        txNotify(tx, db, admin, ownerUid, "Cashback claim rejected",
+          '"' + label + '" ka cashback claim reject ho gaya hai.', pushQueue);
+      }
+      return { status: approved ? "approved" : "rejected", cashback, refunded: !approved && kind === "order" ? delta : 0 };
+    });
+    await flushPushQueue(admin, db, pushQueue);
+    return res.json({ ok: true, ...result });
+  } catch (err) {
+    return sendApiError(res, err, "store admin review");
+  }
+});
 
 // ---------------------------------------------------------------------------
 // Binance Pay merchant API
