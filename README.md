@@ -495,8 +495,9 @@ se deta hai (VPS par default 3000).
 ## Poster profile box (2026-12-14)
 
 - Task submit page par SproutGigs-style poster info box: **Done**
-  (approved of workers), **Poster** naam (admin task par bhi asal
-  user ka naam, email kabhi nahi; naam na ho to "Admin"),
+  (approved of workers), **Poster** naam (admin task par asal
+  user ka naam, employee ke template se post kiye task par employee
+  ka naam; email kabhi nahi; naam na ho to "Admin"/"Employee"),
   **Time to rate** (auto-approve days), **Category**,
   **Member since** (poster account ki umar), **Poster stats**
   (approved / approval %; koi reviewed submission na ho to "New poster").

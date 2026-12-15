@@ -1506,9 +1506,10 @@ function validateShopBody(body) {
 // aggregate review stats across the poster's tasks. Aggregate only —
 // email, balance and other private user fields are never returned.
 // Admin tasks (postedBy "") show the admin user's real display name
-// (createdByAdmin — for employee-posted tasks that is the template
-// owner), falling back to "Admin" only when no name is stored;
-// stats cover admin tasks.
+// (createdByAdmin), falling back to "Admin" only when no name is
+// stored; stats cover admin tasks. Employee-posted tasks
+// (postedByEmployeeUid set) instead show that employee's name,
+// member-since and stats across the tasks they posted.
 app.get("/api/poster-profile", async (req, res) => {
   const ctx = requireAdmin(res, "Poster profile");
   if (!ctx) return;
@@ -1525,10 +1526,12 @@ app.get("/api/poster-profile", async (req, res) => {
     const task = taskSnap.data() || {};
     const posterUid = typeof task.postedBy === "string" ? task.postedBy : "";
     const isAdminTask = !posterUid;
-    const profileUid = posterUid ||
+    const employeeUid = isNonEmptyString(task.postedByEmployeeUid)
+      ? task.postedByEmployeeUid.trim() : "";
+    const profileUid = employeeUid || posterUid ||
       (typeof task.createdByAdmin === "string" ? task.createdByAdmin : "");
 
-    let name = isAdminTask ? "Admin" : "Poster";
+    let name = employeeUid ? "Employee" : isAdminTask ? "Admin" : "Poster";
     let memberSince = null;
     if (profileUid) {
       const userSnap = await db.collection("users").doc(profileUid).get();
@@ -1544,12 +1547,18 @@ app.get("/api/poster-profile", async (req, res) => {
 
     // Reviewed submissions across this poster's tasks. Submissions carry
     // posterUid ("" for admin tasks); older ones may not, so also match
-    // by the poster's task ids and dedupe by submission id.
-    const tasksSnap = await db.collection("tasks")
-      .where("postedBy", "==", posterUid).limit(200).get();
+    // by the poster's task ids and dedupe by submission id. For an
+    // employee-posted task the stats cover only tasks that employee
+    // posted (matched by postedByEmployeeUid + task ids) — posterUid ""
+    // would pull in every admin task, so that query is skipped there.
+    const tasksSnap = employeeUid
+      ? await db.collection("tasks")
+        .where("postedByEmployeeUid", "==", employeeUid).limit(200).get()
+      : await db.collection("tasks")
+        .where("postedBy", "==", posterUid).limit(200).get();
     const taskIds = tasksSnap.docs.map((d) => d.id);
     if (!taskIds.includes(taskId)) taskIds.push(taskId);
-    const queries = [
+    const queries = employeeUid ? [] : [
       db.collection("task_submissions").where("posterUid", "==", posterUid).limit(1000).get(),
     ];
     for (let i = 0; i < taskIds.length; i += 30) {
@@ -1572,6 +1581,7 @@ app.get("/api/poster-profile", async (req, res) => {
       poster: {
         name,
         isAdmin: isAdminTask,
+        isEmployeePosted: Boolean(employeeUid),
         memberSince,
         approvedCount,
         reviewedCount,
