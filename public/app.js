@@ -3067,7 +3067,8 @@
   function employeeTemplatesHtml() {
     const head = '<section class="card"><h2 style="margin-top:0">Admin Templates</h2>' +
       '<p class="muted small">Ye Admin ke templates hain — sirf dekh sakte ho, edit nahi. ' +
-      '"Post task" dabane par task bilkul template jaisa post ho jayega, kuch change nahi hoga.</p></section>';
+      '"Post task" dabane par task bilkul template jaisa post ho jayega, kuch change nahi hoga. ' +
+      "Post karne ke liye balance nahi chahiye — payment Admin balance se hogi.</p></section>";
     if (!S.adminTemplates.loaded) return head + '<div class="card empty">Templates load ho rahay hain…</div>';
     if (S.adminTemplates.error) return head + '<div class="card empty">' + esc(S.adminTemplates.error) + "</div>";
     if (!S.adminTemplates.list.length) {
@@ -3698,7 +3699,8 @@
       S.sheet = {
         type: "confirm", title: "Task post karoon?",
         message: '"' + (tpl.title || "Task") + '" — ' + money(tpl.reward) + " × " +
-          (workerCount(tpl) || "—") + " workers. Task bilkul template jaisa post hoga, kuch change nahi hoga.",
+          (workerCount(tpl) || "—") + " workers. Task bilkul template jaisa post hoga, kuch change nahi hoga. " +
+          "Post karne ke liye balance nahi chahiye — payment Admin balance se hogi.",
         confirmLabel: "Post task", confirmClass: "", confirmAction: "employee-post", id: tpl.id,
       };
       return render();

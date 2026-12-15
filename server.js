@@ -797,8 +797,10 @@ app.post("/api/upgrade-bonus-settle", async (req, res) => {
 // POST /api/staff-review
 // Body: { kind: "submission" | "deposit" | "withdrawal", id, decision }
 // Admin/employee review queues. Submissions here are admin-posted tasks
-// only (posters settle their own via /api/poster-settle); the referral
-// commission on admin tasks is funded from the admin's balance. Gateway
+// only (posters settle their own via /api/poster-settle); reward +
+// referral commission on admin tasks are funded from the ADMIN balance
+// (task owner), never the employee's — employee needs no balance to
+// post from a template or to approve. Gateway
 // deposits are refused — Phase 3 verifies those with the gateway itself.
 // Internal transaction shared with the auto-approve sweep (actorUid
 // "system"); withdrawals are never swept.
@@ -910,14 +912,25 @@ async function staffReviewTx(tx, admin, db, { kind, id, decision, reason, actorU
 
     const deltas = new Map();
     addDelta(deltas, workerUid, reward);
+    const commissionDue = referrerUid && commission > 0 ? commission : 0;
+    if (commissionDue) addDelta(deltas, referrerUid, commissionDue);
 
-    if (referrerUid && commission > 0) {
-      // Commission is funded by the admin: the caller when they are
-      // admin, otherwise the first admin account.
+    // Reward + referral commission are funded by the ADMIN balance —
+    // never the employee's, even when an employee posted the task from
+    // a template or approves the submission. Payer is the task owner
+    // (createdByAdmin = admin who posted / template owner), else the
+    // caller when they are admin, else the first admin account.
+    const totalDue = round2(reward + commissionDue);
+    if (totalDue > 0) {
       let adminUid = null;
-      if (caller && caller.isAdmin === true) {
-        adminUid = actorUid;
-      } else {
+      const ownerUid = typeof task.createdByAdmin === "string"
+        ? task.createdByAdmin.trim() : "";
+      if (ownerUid) {
+        const ownerData = await txReadUser(tx, db, userDataByUid, ownerUid);
+        if (ownerData && ownerData.isAdmin === true) adminUid = ownerUid;
+      }
+      if (!adminUid && caller && caller.isAdmin === true) adminUid = actorUid;
+      if (!adminUid) {
         const adminSnap = await tx.get(
           db.collection("users").where("isAdmin", "==", true).limit(1)
         );
@@ -927,15 +940,19 @@ async function staffReviewTx(tx, admin, db, { kind, id, decision, reason, actorU
         }
       }
       const adminData = adminUid ? userDataByUid.get(adminUid) : null;
-      if (!adminData || num(adminData.mainBalance, 0) < commission) {
+      // Net debit if the admin is also the worker/referrer here.
+      const adminNet = round2(-totalDue +
+        (adminUid === workerUid ? reward : 0) +
+        (adminUid === referrerUid ? commissionDue : 0));
+      if (!adminData || num(adminData.mainBalance, 0) + adminNet < 0) {
         throw new ApiError(
           400,
-          "Admin balance is not enough to pay the referral commission.",
+          "Admin balance kam hai — approval ke liye " + money(totalDue) +
+            " Admin balance se chahiye. Employee balance se payment nahi hoti.",
           "admin-balance"
         );
       }
-      addDelta(deltas, adminUid, -commission);
-      addDelta(deltas, referrerUid, commission);
+      addDelta(deltas, adminUid, -totalDue);
     }
 
     txApplyBalanceDeltas(tx, db, admin, userDataByUid, deltas);
