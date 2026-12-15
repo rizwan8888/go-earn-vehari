@@ -796,7 +796,9 @@ app.post("/api/upgrade-bonus-settle", async (req, res) => {
 
 // POST /api/staff-review
 // Body: { kind: "submission" | "deposit" | "withdrawal", id, decision }
-// Admin/employee review queues. Submissions here are admin-posted tasks
+// Admin/employee review queues. Employees review task submissions
+// only — deposits/withdrawals are admin-only (enforced below, system
+// sweep excepted). Submissions here are admin-posted tasks
 // only (posters settle their own via /api/poster-settle); reward +
 // referral commission on admin tasks are funded from the ADMIN balance
 // (task owner), never the employee's — employee needs no balance to
@@ -814,6 +816,15 @@ async function staffReviewTx(tx, admin, db, { kind, id, decision, reason, actorU
     caller = callerSnap.exists ? callerSnap.data() : null;
     if (!caller || (caller.isAdmin !== true && caller.isEmployee !== true)) {
       throw new ApiError(403, "Only admin or employee accounts can review.");
+    }
+    // Deposits/withdrawals are admin-only: employees must not approve
+    // or reject them, even by calling this endpoint directly.
+    if (kind !== "submission" && caller.isAdmin !== true) {
+      throw new ApiError(
+        403,
+        "Deposit/withdrawal review sirf Admin kar sakta hai — employee nahi.",
+        "admin-only-review"
+      );
     }
   }
 

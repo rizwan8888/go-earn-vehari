@@ -50,7 +50,7 @@ Shuru: 2026-12-09, Rizwan ke kehne par ("Standalone version banao").
 ### Phase 2 — Poster + Admin
 - Poster: Post a Task (steps section, required proofs, job settings, category, escrow hold), My Jobs (status + category filter, search, sort), submissions review (approve/reject, server settlement endpoint), full edit (title/detail/category/steps/proofs/workers/reward, escrow adjustment), close early, repost, delete
 - Admin: Post a Task (admin rules), review queues (submissions/deposits/withdrawals, status filters), All submissions/Proofs, Users list (upgrade filter + search, balance adjust, make/remove employee), Settings (fees, timers, appearance), announcement notification
-- Employee role: review queues + Admin templates (read-only, template jaisa task post, edit nahi)
+- Employee role: task submission review + Admin templates (read-only, template jaisa task post, edit nahi); deposits/withdrawals review sirf Admin
 - My Job Templates: poster + admin (NEW TEMPLATE, list count/sort/search, use/edit/delete, save-as-template tick + job menu)
 - Server settlement endpoints: poster settle, upgrade bonus settle, staff review
 
@@ -164,8 +164,10 @@ Banaya gaya:
   referralBonus, Pending Approval Timer hours — sirf deposits + admin-task
   submissions, withdrawals kabhi nahi — autoLogoutMinutes 0=off),
   Announcement (sab users ko notification).
-- **Employee:** Admin tab mein review queues (admin-task submissions,
-  deposits, withdrawals) aur **Templates** section hai — wahan sirf Admin
+- **Employee:** Admin tab mein sirf admin-task submissions ki review queue
+  (deposits/withdrawals review employee ko nahi milta — woh sirf Admin
+  hai, server bhi employee ko refuse karta hai) aur **Templates** section
+  hai — wahan sirf Admin
   ke templates read-only dikhte hain (title/category/reward/workers),
   "Post task" par confirm ke baad task bilkul template jaisa admin task
   ban kar post ho jata hai (koi field edit nahi, template create/edit/
@@ -208,9 +210,11 @@ Banaya gaya:
     admin hona lazmi, aam user refuse).
   - `POST /api/staff-review` — employee/admin review: admin-task
     submission (worker reward + referrer 10% admin balance se; admin
-    balance kam ho to refuse, kuch change nahi), manual deposit credit
-    (gateway/auto deposit yahan refuse — Phase 3), withdrawal approval
-    par debit (balance kam ho to refuse; payment 7 business days).
+    balance kam ho to refuse, kuch change nahi). Deposit/withdrawal
+    review sirf admin (employee direct call kare to bhi 403): manual
+    deposit credit (gateway/auto deposit yahan refuse — Phase 3),
+    withdrawal approval par debit (balance kam ho to refuse; payment
+    7 business days).
 
 Local chala kar dekho: wohi Phase 1 walay steps (`npm install`, `npm start`,
 http://localhost:3000).

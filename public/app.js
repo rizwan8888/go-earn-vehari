@@ -2189,10 +2189,13 @@
   }
 
   async function loadStaffData() {
+    // Employees review task submissions only — deposits/withdrawals are
+    // admin-only, so don't even load those collections for employees.
+    const moneyQueues = isAdminUser();
     const [subs, deps, wds, users] = await Promise.all([
       safeGet(db.collection("task_submissions").get(), null),
-      safeGet(db.collection("deposits").get(), null),
-      safeGet(db.collection("withdraws").get(), null),
+      moneyQueues ? safeGet(db.collection("deposits").get(), null) : null,
+      moneyQueues ? safeGet(db.collection("withdraws").get(), null) : null,
       safeGet(db.collection("users").get(), null),
     ]);
     S.staff = {
@@ -2202,7 +2205,7 @@
       users: docsOf(users),
     };
     S.staffLoaded = true;
-    if ((!subs || !deps || !wds) && !S.staffToastShown) {
+    if ((!subs || (moneyQueues && (!deps || !wds))) && !S.staffToastShown) {
       S.staffToastShown = true;
       toast("Staff data pura load nahi ho saka — Firestore permissions check karo.");
     }
@@ -3146,12 +3149,19 @@
         : '<div class="card empty">Is filter mein kuch nahi.</div>') + "</div></section>";
   }
   function reviewQueuesHtml() {
-    return staffQueueHtml("Task submissions (admin tasks)", "submission", adminTaskSubmissions(), S.staffSubFilter) +
-      staffQueueHtml("Deposits", "deposit", S.staff.deposits, S.staffDepFilter) +
-      staffQueueHtml("Withdrawals", "withdrawal", S.staff.withdraws, S.staffWdFilter);
+    // Employee: sirf task submissions. Deposits/Withdrawals sirf Admin.
+    let html = staffQueueHtml("Task submissions (admin tasks)", "submission", adminTaskSubmissions(), S.staffSubFilter);
+    if (isAdminUser()) {
+      html += staffQueueHtml("Deposits", "deposit", S.staff.deposits, S.staffDepFilter) +
+        staffQueueHtml("Withdrawals", "withdrawal", S.staff.withdraws, S.staffWdFilter);
+    }
+    return html;
   }
   async function staffDecide(kind, id, decision, reason) {
     if (S.busy) return;
+    if (kind !== "submission" && !isAdminUser()) {
+      return toast("Deposit/withdrawal review sirf Admin kar sakta hai.");
+    }
     S.busy = true; render();
     try {
       await apiPost("/api/staff-review", { kind, id, decision, reason: reason || "" });
