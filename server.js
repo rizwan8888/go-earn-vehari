@@ -1505,7 +1505,10 @@ function validateShopBody(body) {
 // task submit page (SproutGigs-style): display name, member-since and
 // aggregate review stats across the poster's tasks. Aggregate only —
 // email, balance and other private user fields are never returned.
-// Admin tasks (postedBy "") show as "Admin"; stats cover admin tasks.
+// Admin tasks (postedBy "") show the admin user's real display name
+// (createdByAdmin — for employee-posted tasks that is the template
+// owner), falling back to "Admin" only when no name is stored;
+// stats cover admin tasks.
 app.get("/api/poster-profile", async (req, res) => {
   const ctx = requireAdmin(res, "Poster profile");
   if (!ctx) return;
@@ -1531,9 +1534,9 @@ app.get("/api/poster-profile", async (req, res) => {
       const userSnap = await db.collection("users").doc(profileUid).get();
       if (userSnap.exists) {
         const user = userSnap.data() || {};
-        if (!isAdminTask && isNonEmptyString(user.name)) {
+        if (isNonEmptyString(user.name)) {
           // Never show an email address as the display name.
-          name = user.name.trim().split("@")[0].slice(0, 60) || "Poster";
+          name = user.name.trim().split("@")[0].slice(0, 60) || name;
         }
         memberSince = tsMillis(user.createdAt) || null;
       }
