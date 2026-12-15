@@ -88,6 +88,8 @@
     jobSearch: "",
     jobSort: "newest",
     adminSection: "review", // review|post|jobs|templates|proofs|users|settings|announcement
+    employeeSection: "review", // review|templates (employee: review queues + admin templates read-only)
+    adminTemplates: { loaded: false, error: "", list: [] },
     staff: { submissions: [], deposits: [], withdraws: [], users: [] },
     staffLoaded: false,
     staffToastShown: false,
@@ -323,6 +325,7 @@
     await loadPosterSubmissions();
     if (S.profile && (S.profile.isAdmin || S.profile.isEmployee)) {
       await loadStaffData();
+      if (!S.profile.isAdmin) await loadAdminTemplates();
     } else {
       S.staff = { submissions: [], deposits: [], withdraws: [], users: [] };
       S.staffLoaded = false;
@@ -1910,9 +1913,16 @@
       return '<section class="card"><h2>Admin</h2><p class="muted">Ye section sirf admin/employee ke liye hai.</p></section>';
     }
     if (!isAdminUser()) {
-      // Employee: review queues only.
-      return '<section class="row spread"><h2 style="margin:0">Review queues</h2>' +
-        '<span class="badge">Employee</span></section>' + reviewQueuesHtml();
+      // Employee: review queues + Admin templates (read-only, post as-is).
+      const empSections = [["review", "Review queues"], ["templates", "Templates"]];
+      const empChips = '<div class="chips section-chips">' + empSections.map(([id, label]) =>
+        '<button type="button" class="chip' + (S.employeeSection === id ? " active" : "") +
+        '" data-action="employee-section" data-section="' + id + '">' + label + "</button>").join("") + "</div>";
+      const empBody = S.employeeSection === "templates"
+        ? employeeTemplatesHtml() : reviewQueuesHtml();
+      return '<section class="row spread"><h2 style="margin:0">Employee</h2>' +
+        '<span class="badge">Employee</span></section>' +
+        "<section>" + empChips + "</section>" + empBody;
     }
     const sections = [
       ["review", "Review queues"], ["post", "Post a Task"], ["jobs", "My Jobs"],
@@ -2841,6 +2851,7 @@
         '<span class="small muted">' + money(t.reward) + " × " + (total || "—") + " workers</span>" +
         (total ? '<span class="small muted">Approved ' + (Number.isFinite(approved) ? approved : 0) + "/" + total + "</span>" : "") +
         (kind === "poster" ? '<span class="small muted">Escrow left ' + money(escrowLeft) + "</span>" : "") +
+        (kind === "admin" && t.postedByEmployeeUid ? '<span class="badge">Employee posted</span>' : "") +
         '<span class="small muted">' + esc(fmtDate(t.createdAt)) + "</span></div>" +
         '<div class="job-actions">' +
           '<button class="btn ghost small-btn" data-action="edit-job" data-id="' + esc(t.id) + '" data-kind="' + kind + '">Edit</button>' +
@@ -2957,7 +2968,7 @@
   function confirmSheetHtml() {
     return "<h2>" + esc(S.sheet.title) + "</h2><p class=\"muted\">" + esc(S.sheet.message) + "</p>" +
       '<div class="row" style="margin-top:16px"><button class="btn ghost" data-action="close-sheet" style="flex:1">CANCEL</button>' +
-      '<button class="btn danger-btn" data-action="confirm-yes" style="flex:1" ' +
+      '<button class="btn ' + esc(S.sheet.confirmClass || "danger-btn") + '" data-action="confirm-yes" style="flex:1" ' +
       (S.busy ? "disabled" : "") + ">" + esc(S.sheet.confirmLabel || "Confirm") + "</button></div>";
   }
 
@@ -3036,6 +3047,58 @@
         '<option value="newest"' + (S.templateSort === "newest" ? " selected" : "") + ">Newest</option>" +
         '<option value="title"' + (S.templateSort === "title" ? " selected" : "") + ">Title</option></select></label></div>" +
       '<div class="list" id="templates-list">' + templatesListHtml() + "</div></section>";
+  }
+
+  // ------------------------------------- employee: admin templates (read-only)
+  async function loadAdminTemplates() {
+    if (!S.user) return;
+    try {
+      const data = await apiGet("/api/employee/admin-templates");
+      S.adminTemplates.list = data.templates || [];
+      S.adminTemplates.error = "";
+    } catch (err) {
+      S.adminTemplates.list = [];
+      S.adminTemplates.error = err && err.status === 503
+        ? "Templates abhi available nahi — server par service account set honay ke baad chalen ge."
+        : "Templates load nahi ho sakay — refresh karke dobara try karo.";
+    }
+    S.adminTemplates.loaded = true;
+  }
+  function employeeTemplatesHtml() {
+    const head = '<section class="card"><h2 style="margin-top:0">Admin Templates</h2>' +
+      '<p class="muted small">Ye Admin ke templates hain — sirf dekh sakte ho, edit nahi. ' +
+      '"Post task" dabane par task bilkul template jaisa post ho jayega, kuch change nahi hoga.</p></section>';
+    if (!S.adminTemplates.loaded) return head + '<div class="card empty">Templates load ho rahay hain…</div>';
+    if (S.adminTemplates.error) return head + '<div class="card empty">' + esc(S.adminTemplates.error) + "</div>";
+    if (!S.adminTemplates.list.length) {
+      return head + '<div class="card empty">Abhi Admin ka koi template nahi hai. ' +
+        "Admin Templates mein template banaye to yahan nazar aayega.</div>";
+    }
+    const cards = S.adminTemplates.list.map((t) =>
+      '<article class="card"><div class="row spread"><strong>' + esc(t.title || "Template") + "</strong>" +
+      '<span class="badge">Admin</span></div>' +
+      '<div class="row wrap" style="margin-top:6px"><span class="badge">' + categoryLabel(taskCategory(t)) + "</span>" +
+      '<span class="small muted">' + money(t.reward) + " × " + (workerCount(t) || "—") + " workers</span>" +
+      '<span class="small muted">Auto-approve ' + (Number(t.autoApproveDays) || 7) + " days</span></div>" +
+      (t.description ? '<p class="small muted">' + esc(t.description) + "</p>" : "") +
+      '<div class="job-actions">' +
+        '<button class="btn small-btn" data-action="employee-post-template" data-id="' + esc(t.id) + '"' +
+        (S.busy ? " disabled" : "") + ">Post task</button>" +
+      "</div></article>").join("");
+    return head + '<section class="list">' + cards + "</section>";
+  }
+  async function postFromAdminTemplate(templateId) {
+    if (S.busy) return;
+    S.busy = true; render();
+    try {
+      const r = await apiPost("/api/employee/post-template", { templateId });
+      toast('Task post ho gaya: "' + (r.title || "Task") + '" (' +
+        money(r.reward) + " × " + r.workerCount + " workers).");
+      S.employeeSection = "review";
+      await loadAll();
+    } catch (err) {
+      apiErrorToast(err, "Task post nahi ho saka.");
+    } finally { S.busy = false; render(); }
   }
 
   // --------------------------------------------------------- admin / staff
@@ -3621,6 +3684,25 @@
       if (sec === "store") { render(); await loadStore(); return render(); }
       return render();
     }
+    if (action === "employee-section") {
+      S.employeeSection = el.dataset.section === "templates" ? "templates" : "review";
+      S.page = null;
+      if (S.employeeSection === "templates" && !S.adminTemplates.loaded) {
+        render(); await loadAdminTemplates(); return render();
+      }
+      return render();
+    }
+    if (action === "employee-post-template") {
+      const tpl = S.adminTemplates.list.find((t) => t.id === el.dataset.id);
+      if (!tpl) return;
+      S.sheet = {
+        type: "confirm", title: "Task post karoon?",
+        message: '"' + (tpl.title || "Task") + '" — ' + money(tpl.reward) + " × " +
+          (workerCount(tpl) || "—") + " workers. Task bilkul template jaisa post hoga, kuch change nahi hoga.",
+        confirmLabel: "Post task", confirmClass: "", confirmAction: "employee-post", id: tpl.id,
+      };
+      return render();
+    }
     if (action === "add-step") {
       if (S.draft && S.draft.taskSteps.length < 10) S.draft.taskSteps.push("");
       return render();
@@ -3728,6 +3810,7 @@
     if (action === "confirm-yes") {
       const sheet = S.sheet;
       S.sheet = null;
+      if (sheet.confirmAction === "employee-post") return postFromAdminTemplate(sheet.id);
       if (sheet.confirmAction === "close") return closeOrDeleteJob(sheet.id, false);
       if (sheet.confirmAction === "delete") return closeOrDeleteJob(sheet.id, true);
       if (sheet.confirmAction === "store-delete") {

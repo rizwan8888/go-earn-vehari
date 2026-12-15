@@ -50,7 +50,7 @@ Shuru: 2026-12-09, Rizwan ke kehne par ("Standalone version banao").
 ### Phase 2 — Poster + Admin
 - Poster: Post a Task (steps section, required proofs, job settings, category, escrow hold), My Jobs (status + category filter, search, sort), submissions review (approve/reject, server settlement endpoint), full edit (title/detail/category/steps/proofs/workers/reward, escrow adjustment), close early, repost, delete
 - Admin: Post a Task (admin rules), review queues (submissions/deposits/withdrawals, status filters), All submissions/Proofs, Users list (upgrade filter + search, balance adjust, make/remove employee), Settings (fees, timers, appearance), announcement notification
-- Employee role: sirf review queues
+- Employee role: review queues + Admin templates (read-only, template jaisa task post, edit nahi)
 - My Job Templates: poster + admin (NEW TEMPLATE, list count/sort/search, use/edit/delete, save-as-template tick + job menu)
 - Server settlement endpoints: poster settle, upgrade bonus settle, staff review
 
@@ -164,9 +164,17 @@ Banaya gaya:
   referralBonus, Pending Approval Timer hours — sirf deposits + admin-task
   submissions, withdrawals kabhi nahi — autoLogoutMinutes 0=off),
   Announcement (sab users ko notification).
-- **Employee:** Admin tab sirf review queues dikhata hai (admin-task
-  submissions, deposits, withdrawals); Settings/Users/posting nahi.
-  Home par Employee badge. Approvals server staff-review se.
+- **Employee:** Admin tab mein review queues (admin-task submissions,
+  deposits, withdrawals) aur **Templates** section hai — wahan sirf Admin
+  ke templates read-only dikhte hain (title/category/reward/workers),
+  "Post task" par confirm ke baad task bilkul template jaisa admin task
+  ban kar post ho jata hai (koi field edit nahi, template create/edit/
+  delete bhi nahi; values server template doc se copy karta hai, client
+  se nahi). Employee-posted task par `postedByEmployeeUid` save hota
+  hai, Admin My Jobs mein "Employee posted" badge dikhta hai aur admin
+  ko notification jati hai. Settings/Users/Store/free-form posting
+  employee ko nahi milta. Home par Employee badge. Approvals server
+  staff-review se.
 - **My Job Templates:** "+ NEW TEMPLATE", count, Sort by/Last updated,
   search, khaali honay par samjhane wala message; Use template (form
   pre-fill), Edit, Delete; poster templates poster rules, admin templates
@@ -194,6 +202,10 @@ Banaya gaya:
     Needs Revise se sirf Reject ho sakta hai. Task tab tak finished/escrow
     refund nahi hota jab tak pending/revise submissions baqi hon, aur
     auto-approve sweep Needs Revise ko kabhi approve nahi karti.
+  - `GET /api/employee/admin-templates` + `POST /api/employee/post-template`
+    — employee/admin: admin templates read-only list aur template se
+    bilkul waisa hi admin task post (server-side copy, template owner
+    admin hona lazmi, aam user refuse).
   - `POST /api/staff-review` — employee/admin review: admin-task
     submission (worker reward + referrer 10% admin balance se; admin
     balance kam ho to refuse, kuch change nahi), manual deposit credit

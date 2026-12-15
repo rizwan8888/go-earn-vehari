@@ -1092,6 +1092,180 @@ app.post("/api/staff-review", async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
+// Employee posts from Admin templates (read-only).
+// Employee Admin view lists ADMIN templates only (kind "admin", owner is
+// an admin user) and can post a task exactly as the template says — no
+// field editing, no template create/edit/delete. Values are copied
+// server-side from the template document, never from the client. The
+// posted task is a normal admin task (postedBy "", createdByAdmin =
+// template owner, no hold/fee), so submissions land in the staff review
+// queues and approval pays like any admin task. postedByEmployeeUid
+// records which employee posted it (admin visibility only).
+// ---------------------------------------------------------------------------
+
+const TEMPLATE_CATEGORY_ALIASES = {
+  "app-signup": "sign-up", "app signup": "sign-up", "app sign up": "sign-up",
+  "sign up": "sign-up",
+  signup: "sign-up", "sign-up": "sign-up",
+  "app install": "app-install", "app-install": "app-install",
+  cashback: "cashback",
+  "social media": "social-media", "social-media": "social-media",
+  other: "other",
+};
+function templateCategory(value) {
+  return TEMPLATE_CATEGORY_ALIASES[String(value || "").trim().toLowerCase()] || "other";
+}
+
+// Sanitize + validate an admin template into task fields (admin rules:
+// reward $0–$55, workers 1–5000, Max Pos 1, auto-approve 1–7 days).
+// Throws ApiError when the template cannot be posted as-is.
+function adminTemplateFields(tpl) {
+  const title = typeof tpl.title === "string" ? tpl.title.trim().slice(0, 200) : "";
+  if (!title) throw new ApiError(400, "Template ka title khaali hai — admin se theek karwao.");
+  const workers = Math.floor(num(tpl.workerCount, 0));
+  if (!(workers >= 1 && workers <= 5000)) {
+    throw new ApiError(400, "Template ke workers 1–5000 mein nahi hain — admin se theek karwao.");
+  }
+  const reward = round2(num(tpl.reward, NaN));
+  if (!(reward >= 0 && reward <= 55)) {
+    throw new ApiError(400, "Template ka reward $0–$55 mein nahi hai — admin se theek karwao.");
+  }
+  const autoDaysRaw = Math.floor(num(tpl.autoApproveDays, 7));
+  const autoApproveDays = autoDaysRaw >= 1 && autoDaysRaw <= 7 ? autoDaysRaw : 7;
+  const steps = (Array.isArray(tpl.taskSteps) ? tpl.taskSteps : [])
+    .map((s) => String(s || "").trim().slice(0, 1000)).filter(Boolean).slice(0, 10);
+  const proofs = (Array.isArray(tpl.proofs) ? tpl.proofs : []).slice(0, 10).map((p, i) => ({
+    label: String((p && p.label) || "").trim().slice(0, 500) || ("Proof " + (i + 1)),
+    type: p && p.type === "text" ? "text" : "screenshot",
+    required: !p || p.required !== false,
+  }));
+  if (!proofs.length) proofs.push({ label: "Proof 1", type: "screenshot", required: true });
+  return {
+    title,
+    description: typeof tpl.description === "string" ? tpl.description.trim().slice(0, 5000) : "",
+    category: templateCategory(tpl.category),
+    taskSteps: steps,
+    proofs,
+    workerCount: workers,
+    reward,
+    maxPos: 1,
+    autoApproveDays,
+  };
+}
+
+// Caller must be admin or employee. Returns the caller user data.
+async function requireStaffCaller(db, uid) {
+  const snap = await db.collection("users").doc(uid).get();
+  const caller = snap.exists ? snap.data() : null;
+  if (!caller || (caller.isAdmin !== true && caller.isEmployee !== true)) {
+    throw new ApiError(403, "Sirf admin ya employee ye kar sakta hai.");
+  }
+  return caller;
+}
+
+// GET /api/employee/admin-templates — admin templates, read-only list.
+app.get("/api/employee/admin-templates", async (req, res) => {
+  const ctx = requireAdmin(res, "Admin templates");
+  if (!ctx) return;
+  const { admin, db } = ctx;
+  const uid = await authenticate(req, res, admin);
+  if (!uid) return;
+  try {
+    await requireStaffCaller(db, uid);
+    const snap = await db.collection("job_templates")
+      .where("kind", "==", "admin").limit(200).get();
+    const ownerIds = [...new Set(snap.docs
+      .map((d) => (d.data() || {}).ownerUid).filter(isNonEmptyString))];
+    const owners = new Map();
+    await Promise.all(ownerIds.map(async (ownerUid) => {
+      const userSnap = await db.collection("users").doc(ownerUid).get();
+      owners.set(ownerUid, userSnap.exists ? userSnap.data() : null);
+    }));
+    const templates = [];
+    snap.docs.forEach((doc) => {
+      const tpl = doc.data() || {};
+      const owner = owners.get(tpl.ownerUid);
+      if (!owner || owner.isAdmin !== true) return; // admin templates only
+      let fields;
+      try { fields = adminTemplateFields(tpl); } catch (err) { return; }
+      templates.push({
+        id: doc.id,
+        ...fields,
+        updatedAt: tsMillis(tpl.updatedAt) || tsMillis(tpl.createdAt) || null,
+      });
+    });
+    templates.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    return res.json({ ok: true, templates });
+  } catch (err) {
+    return sendApiError(res, err, "employee admin-templates");
+  }
+});
+
+// POST /api/employee/post-template  Body: { templateId }
+// Posts the admin template exactly as-is. Any other client fields are
+// ignored — reward/workers/title always come from the template doc.
+app.post("/api/employee/post-template", async (req, res) => {
+  const ctx = requireAdmin(res, "Post from template");
+  if (!ctx) return;
+  const { admin, db } = ctx;
+  const uid = await authenticate(req, res, admin);
+  if (!uid) return;
+  const templateId = isNonEmptyString((req.body || {}).templateId)
+    ? req.body.templateId.trim() : "";
+  if (!templateId) {
+    return res.status(400).json({ ok: false, error: "Expected { templateId }." });
+  }
+  try {
+    const taskRef = db.collection("tasks").doc();
+    const result = await db.runTransaction(async (tx) => {
+      const callerSnap = await tx.get(db.collection("users").doc(uid));
+      const caller = callerSnap.exists ? callerSnap.data() : null;
+      if (!caller || (caller.isAdmin !== true && caller.isEmployee !== true)) {
+        throw new ApiError(403, "Sirf admin ya employee ye kar sakta hai.");
+      }
+      const tplSnap = await tx.get(db.collection("job_templates").doc(templateId));
+      if (!tplSnap.exists) throw new ApiError(404, "Template nahi mila.");
+      const tpl = tplSnap.data() || {};
+      if (tpl.kind !== "admin" || !isNonEmptyString(tpl.ownerUid)) {
+        throw new ApiError(403, "Ye admin template nahi hai.");
+      }
+      const ownerSnap = await tx.get(db.collection("users").doc(tpl.ownerUid));
+      const owner = ownerSnap.exists ? ownerSnap.data() : null;
+      if (!owner || owner.isAdmin !== true) {
+        throw new ApiError(403, "Ye template kisi admin ka nahi hai.");
+      }
+      const fields = adminTemplateFields(tpl);
+      tx.set(taskRef, {
+        ...fields,
+        postedBy: "",
+        createdByAdmin: tpl.ownerUid,
+        postedByEmployeeUid: caller.isAdmin === true ? "" : uid,
+        templateId,
+        status: "active",
+        escrowHeld: 0,
+        commissionHold: 0,
+        platformFee: 0,
+        approvedCount: 0,
+        createdAt: serverTimestamp(admin),
+        updatedAt: serverTimestamp(admin),
+      });
+      if (caller.isAdmin !== true) {
+        txNotify(
+          tx, db, admin, tpl.ownerUid,
+          "Employee ne task post kiya",
+          'Employee ne template se task post kiya: "' + fields.title + '" (' +
+            money(fields.reward) + " × " + fields.workerCount + " workers)."
+        );
+      }
+      return { title: fields.title, reward: fields.reward, workerCount: fields.workerCount };
+    });
+    return res.json({ ok: true, taskId: taskRef.id, ...result });
+  } catch (err) {
+    return sendApiError(res, err, "employee post-template");
+  }
+});
+
+// ---------------------------------------------------------------------------
 // Phase 3: gateways (Binance Pay / Easypaisa), USDT on-chain, FCM push,
 // auto-approve sweep. All secrets env-only (see .env.example). Money is
 // credited only after the server itself confirms payment with the gateway
