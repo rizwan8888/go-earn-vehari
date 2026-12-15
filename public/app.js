@@ -46,7 +46,7 @@
     autoDepDraft: { amount: "", phone: "" },
     gatewayPending: null, // {paymentId,gateway,amountUsd,amountPkr,checkoutUrl,qrContent,instructions}
     gatewayMessage: "",
-    usdtDepDraft: { txid: "", amount: "" },
+    usdtDepDraft: { txid: "", amount: "", sender: "", mode: "sender" }, // mode: sender | txid
     wdDraft: { method: "Easypaisa", account: "", amount: "" },
     tasks: [],
     mySubmissions: [],
@@ -1656,32 +1656,49 @@
       return '<section class="card"><h2>USDT (wallet) deposit</h2>' +
         '<p class="muted small">Admin ne abhi USDT address set nahi kiya — ye deposit abhi available nahi. Manual deposit use karo.</p></section>';
     }
+    const bySender = S.usdtDepDraft.mode !== "txid";
     return '<section class="card"><h2>USDT (wallet) deposit</h2>' +
-      '<p class="muted small">Neeche walay address par <strong>' + network + '</strong> network se USDT bhejo, phir transaction ID (txid) aur amount likh kar verify karo — server on-chain check karke khud credit karega.</p>' +
+      '<p class="muted small">Neeche walay address par <strong>' + network + '</strong> network se USDT bhejo, phir amount aur apna bhejne wala wallet address likh kar verify karo — txid nahi chahiye, app khud payment dhoondh kar credit karegi.</p>' +
       '<div class="small muted">Network: <strong>' + network + "</strong></div>" +
       '<div class="code-box mono">' + esc(address) + "</div>" +
       '<button class="btn secondary small-btn" data-action="copy-text" data-text="' + esc(address) +
         '" data-msg="USDT address copy ho gaya.">Copy address</button>' +
       '<div class="warn" style="margin-top:12px">Sirf sahi network (' + network +
         ') par bhejo — ghalat network par bheje gaye paisay wapas nahi milenge.</div>' +
-      '<label class="field">Transaction ID (txid)<input type="text" id="usdt-txid" autocomplete="off" placeholder="0x…" value="' +
-        esc(S.usdtDepDraft.txid) + '" /></label>' +
-      '<label class="field">Amount ($)<input type="number" id="usdt-amount" min="0" step="0.01" inputmode="decimal" placeholder="1" value="' +
-        esc(S.usdtDepDraft.amount) + '" /></label>' +
+      '<p class="muted small">Apne wallet se bheja hai to address dalo; Binance/exchange se bheja hai to txid wala tareeqa use karo.</p>' +
+      (bySender
+        ? '<label class="field">Amount ($)<input type="number" id="usdt-amount" min="0" step="0.01" inputmode="decimal" placeholder="1" value="' +
+            esc(S.usdtDepDraft.amount) + '" /></label>' +
+          '<label class="field">Bhejne wala wallet address<input type="text" id="usdt-sender" autocomplete="off" placeholder="' +
+            (network === "TRC20" ? "T…" : "0x…") + '" value="' +
+            esc(S.usdtDepDraft.sender) + '" /></label>'
+        : '<label class="field">Transaction ID (txid)<input type="text" id="usdt-txid" autocomplete="off" placeholder="0x…" value="' +
+            esc(S.usdtDepDraft.txid) + '" /></label>' +
+          '<label class="field">Amount ($)<input type="number" id="usdt-amount" min="0" step="0.01" inputmode="decimal" placeholder="1" value="' +
+            esc(S.usdtDepDraft.amount) + '" /></label>') +
       '<button class="btn block" data-action="usdt-verify-deposit" ' + (S.busy ? "disabled" : "") +
-        ">Verify &amp; credit</button></section>";
+        ">Verify &amp; credit</button>" +
+      '<button class="btn secondary small-btn" data-action="usdt-deposit-mode" data-mode="' +
+        (bySender ? "txid" : "sender") + '">' +
+        (bySender ? "Txid se verify karo" : "Address se verify karo (txid ke baghair)") +
+        "</button></section>";
   }
 
   async function usdtVerifyDeposit() {
     if (S.busy) return;
+    const bySender = S.usdtDepDraft.mode !== "txid";
     const txid = String(S.usdtDepDraft.txid || "").trim();
+    const senderAddress = String(S.usdtDepDraft.sender || "").trim();
     const amount = Number(S.usdtDepDraft.amount);
-    if (!txid) return toast("Transaction ID (txid) likho.");
     if (!(amount > 0)) return toast("Amount theek likho.");
+    if (bySender && !senderAddress) return toast("Bhejne wala wallet address likho.");
+    if (!bySender && !txid) return toast("Transaction ID (txid) likho.");
     S.busy = true; render();
     try {
-      const r = await apiPost("/api/usdt/verify-deposit", { txid, amount });
-      S.usdtDepDraft = { txid: "", amount: "" };
+      const r = bySender
+        ? await apiPost("/api/usdt/verify-deposit-by-sender", { amount, senderAddress })
+        : await apiPost("/api/usdt/verify-deposit", { txid, amount });
+      S.usdtDepDraft = { txid: "", amount: "", sender: "", mode: S.usdtDepDraft.mode };
       toast("USDT deposit confirm ho gaya — " + money(r.amount != null ? r.amount : amount) + " credit ho gaya.");
       await loadAll();
     } catch (err) {
@@ -3646,6 +3663,10 @@
     }
     if (action === "gateway-pay") return gatewayPay();
     if (action === "gateway-check") return gatewayCheck(el.dataset.id);
+    if (action === "usdt-deposit-mode") {
+      S.usdtDepDraft.mode = el.dataset.mode === "txid" ? "txid" : "sender";
+      return render();
+    }
     if (action === "usdt-verify-deposit") return usdtVerifyDeposit();
     // ---- Phase 2 actions ----
     if (action === "page-back") { S.page = null; return render(); }
@@ -3878,6 +3899,7 @@
     }
     if (el.id === "auto-phone") { S.autoDepDraft.phone = el.value; return; }
     if (el.id === "usdt-txid") { S.usdtDepDraft.txid = el.value; return; }
+    if (el.id === "usdt-sender") { S.usdtDepDraft.sender = el.value; return; }
     if (el.id === "usdt-amount") { S.usdtDepDraft.amount = el.value; return; }
     if (el.id === "wd-account") { S.wdDraft.account = el.value; return; }
     if (el.id === "wd-amount") { S.wdDraft.amount = el.value; return; }

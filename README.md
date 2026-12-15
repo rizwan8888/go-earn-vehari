@@ -297,6 +297,17 @@ Sab secrets sirf env vars se (`.env.example` dekho), code/chat mein nahi.
   credit nahi), approved deposit doc, balance credit, notification +
   push. Ghalat amount/address/unconfirmed par saaf refusal aur txid
   record **nahi** hota (theek karke dobara try kar sakte ho).
+- **USDT deposit baghair txid** — `POST /api/usdt/verify-deposit-by-sender`
+  `{amount, senderAddress}` (Wallet mein primary flow; txid wala tareeqa
+  fallback hai). User apne wallet se USDT bhej kar amount + bhejne wala
+  address dalta hai; server pichlay 7 din ke USDT transfers scan karta hai
+  (BEP20: BSC RPC `eth_getLogs` Transfer sender→admin, chunked; TRC20:
+  TronGrid TRC20 transfers), exact amount wala sab se purana **unused** tx
+  wohi create-only record se credit hota hai — ek tx dono tareeqon se
+  dobara credit nahi hota. Payment na mile to kuch credit/record nahi
+  hota. **Binance/exchange se bheja gaya deposit is tareeqay se nahi
+  milega** (sender exchange ka hot wallet hota hai) — us ke liye txid
+  wala tareeqa hai.
 - **USDT auto withdraw** — `POST /api/usdt/auto-withdraw`
   `{amount, address, clientRequestId?}`. Pehle sab pre-checks: hot
   wallet key env mein + settings address + dono ka match (mismatch par
@@ -435,8 +446,9 @@ se deta hai (VPS par default 3000).
    sirf payment ke baad barhe, dobara check par double na ho.
 5. USDT deposit: receiving address par **$1–2** bhejo (choose kiye hue
    network par — BEP20 default hai, ghalat network par bheja gaya USDT
-   wapas nahi aata), txid + amount se verify karo. Wohi txid dobara
-   dalo to refuse hona chahiye.
+   wapas nahi aata), amount + apna sender address dal kar verify karo
+   (txid ke baghair); phir wohi payment dobara claim karo to refuse/
+   payment-not-found aana chahiye. Txid wala tareeqa bhi test kar lo.
 6. USDT auto withdraw: hot wallet mein chhota float + gas (BNB/TRX)
    rakh kar **$1–2** apnay wallet par withdraw karo, tx hash check karo.
 7. Push test: announcement bhejo ya koi approval karo — phone/browser

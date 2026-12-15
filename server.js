@@ -2704,6 +2704,271 @@ async function verifyTrc20Deposit(txid, receivingAddress) {
   return { value: total, decimals: 6 };
 }
 
+
+// ---------------------------------------------------------------------------
+// USDT deposit WITHOUT txid: amount + sender address matching.
+// The user sends USDT from their OWN wallet to the admin receiving address,
+// then enters amount + their sender address. Server scans recent USDT
+// Transfer logs (sender -> admin, exact amount) and credits the oldest
+// matching UNUSED tx through the same create-only used-txid record as the
+// txid flow, so one on-chain tx can never credit twice across both flows.
+// Deposits sent from Binance/exchanges come from the exchange hot wallet,
+// not the user's address, so those still need the txid flow.
+// ---------------------------------------------------------------------------
+
+const USDT_DEPOSIT_SCAN_DAYS = 7;
+const USDT_DEPOSIT_MAX_AMOUNT = 10000;
+const usdtSenderScanLastAt = new Map(); // uid -> ms, simple rate limit
+
+function addressTopic(address) {
+  return "0x" + "0".repeat(24) + address.trim().toLowerCase().replace(/^0x/, "");
+}
+
+// Group matched transfers by txid, keep exact-amount txs, oldest first.
+// transfers: [{ txid, value: BigInt, order: number }]
+function pickExactAmountTxids(transfers, decimals, amountUsd) {
+  const byTxid = new Map();
+  for (const t of transfers || []) {
+    if (!t || !t.txid) continue;
+    const entry = byTxid.get(t.txid) || { txid: t.txid, total: 0n, order: t.order || 0 };
+    entry.total += BigInt(t.value);
+    entry.order = Math.min(entry.order, t.order || 0);
+    byTxid.set(t.txid, entry);
+  }
+  return [...byTxid.values()]
+    .filter((e) => tokenValueMatchesCents(e.total, decimals, amountUsd))
+    .sort((a, b) => a.order - b.order)
+    .map((e) => e.txid);
+}
+
+// BEP20: eth_getLogs Transfer(sender -> admin) on the USDT contract over a
+// bounded recent window. Chunked with limited concurrency; a chunk the RPC
+// rejects for range size is split recursively. Overall deadline keeps the
+// endpoint from hanging — on timeout the user can retry or use txid flow.
+async function scanBep20SenderTransfers(senderAddress, receivingAddress, amount) {
+  const deadline = Date.now() + 45000;
+  const latestHex = await bscRpc("eth_blockNumber", []);
+  const latest = parseInt(latestHex, 16);
+  if (!Number.isFinite(latest) || latest <= 0) {
+    throw new ApiError(502, "BSC network error. Please try again.", "chain-error");
+  }
+  // Estimate the block ~7 days ago from block timestamps (block time varies).
+  let fromBlock = Math.max(0, latest - USDT_DEPOSIT_SCAN_DAYS * 86400);
+  try {
+    const latestBlock = await bscRpc("eth_getBlockByNumber", [latestHex, false]);
+    const latestTs = latestBlock ? parseInt(latestBlock.timestamp, 16) : 0;
+    if (latestTs > 0) {
+      const targetTs = latestTs - USDT_DEPOSIT_SCAN_DAYS * 86400;
+      let guess = fromBlock;
+      for (let i = 0; i < 3; i++) {
+        const block = await bscRpc("eth_getBlockByNumber", ["0x" + guess.toString(16), false]);
+        const ts = block ? parseInt(block.timestamp, 16) : 0;
+        if (!ts) break;
+        const diffSec = ts - targetTs;
+        if (Math.abs(diffSec) < 3600) break;
+        // ~1 block/sec first guess; correction converges in 2-3 reads.
+        guess = Math.max(0, Math.min(latest, guess - diffSec));
+      }
+      fromBlock = guess;
+    }
+  } catch (err) {
+    if (err instanceof ApiError && err.reason === "chain-unreachable") throw err;
+    // Timestamp estimation is best-effort; fall back to the block estimate.
+  }
+
+  const topics = [
+    ERC20_TRANSFER_TOPIC,
+    addressTopic(senderAddress),
+    addressTopic(receivingAddress),
+  ];
+  const transfers = [];
+
+  async function scanRange(start, end) {
+    if (Date.now() > deadline) {
+      throw new ApiError(
+        502,
+        "Payment search mein zyada waqt lag gaya. Kuch minutes baad dobara try karo, ya txid wala tareeqa use karo.",
+        "chain-timeout"
+      );
+    }
+    let logs;
+    try {
+      logs = await bscRpc("eth_getLogs", [{
+        address: USDT_BEP20_CONTRACT,
+        topics,
+        fromBlock: "0x" + start.toString(16),
+        toBlock: "0x" + end.toString(16),
+      }]);
+    } catch (err) {
+      // Range too large for this RPC: split and retry smaller chunks.
+      if (end - start > 1000 && err instanceof ApiError && err.reason === "chain-error") {
+        const mid = Math.floor((start + end) / 2);
+        await scanRange(start, mid);
+        await scanRange(mid + 1, end);
+        return;
+      }
+      throw err;
+    }
+    for (const log of logs || []) {
+      if (
+        String(log.address || "").toLowerCase() !== USDT_BEP20_CONTRACT.toLowerCase() ||
+        !log.topics ||
+        String(log.topics[0] || "").toLowerCase() !== ERC20_TRANSFER_TOPIC ||
+        String(log.topics[1] || "").toLowerCase() !== topics[1] ||
+        String(log.topics[2] || "").toLowerCase() !== topics[2] ||
+        log.removed
+      ) continue;
+      transfers.push({
+        txid: String(log.transactionHash || "").toLowerCase(),
+        value: BigInt(log.data),
+        order: parseInt(log.blockNumber, 16) * 100000 + parseInt(log.logIndex || "0x0", 16),
+      });
+    }
+  }
+
+  const CHUNK = 20000;
+  const ranges = [];
+  for (let start = fromBlock; start <= latest; start += CHUNK) {
+    ranges.push([start, Math.min(latest, start + CHUNK - 1)]);
+  }
+  let nextRange = 0;
+  async function worker() {
+    while (nextRange < ranges.length) {
+      const [start, end] = ranges[nextRange++];
+      await scanRange(start, end);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(6, ranges.length) }, worker));
+  return pickExactAmountTxids(transfers, 18, amount);
+}
+
+// TRC20: TronGrid TRC20 transfers TO the admin address in the window,
+// filtered to the sender + exact amount. Paginated, bounded pages.
+async function scanTrc20SenderTransfers(senderAddress, receivingAddress, amount) {
+  const base = (process.env.TRONGRID_API_URL || "https://api.trongrid.io").replace(/\/$/, "");
+  const minTimestamp = Date.now() - USDT_DEPOSIT_SCAN_DAYS * 86400 * 1000;
+  const transfers = [];
+  let fingerprint = "";
+  for (let page = 0; page < 5; page++) {
+    const params = new URLSearchParams({
+      only_to: "true",
+      limit: "200",
+      contract_address: USDT_TRC20_CONTRACT,
+      min_timestamp: String(minTimestamp),
+      order_by: "block_timestamp,asc",
+    });
+    if (fingerprint) params.set("fingerprint", fingerprint);
+    let result;
+    try {
+      result = await fetchJson(
+        base + "/v1/accounts/" + encodeURIComponent(receivingAddress.trim()) +
+          "/transactions/trc20?" + params.toString(),
+        { headers: tronGridHeaders() },
+        20000
+      );
+    } catch (err) {
+      throw new ApiError(502, "Could not reach the Tron network. Please try again.", "chain-unreachable");
+    }
+    const rows = (result.json && result.json.data) || [];
+    for (const row of rows) {
+      if (
+        row.type !== "Transfer" ||
+        !tronAddressEquals(row.from, senderAddress.trim()) ||
+        !tronAddressEquals(row.to, receivingAddress.trim()) ||
+        !(row.token_info && tronAddressEquals(row.token_info.address, USDT_TRC20_CONTRACT))
+      ) continue;
+      transfers.push({
+        txid: String(row.transaction_id || "").toLowerCase(),
+        value: BigInt(row.value),
+        order: Number(row.block_timestamp) || 0,
+      });
+    }
+    fingerprint =
+      result.json && result.json.meta && result.json.meta.fingerprint
+        ? result.json.meta.fingerprint
+        : "";
+    if (!fingerprint || rows.length === 0) break;
+  }
+  return pickExactAmountTxids(transfers, 6, amount);
+}
+
+// Shared crediting path for BOTH USDT deposit flows (txid + sender match):
+// ONE transaction records the txid create-only, creates the approved
+// deposit, credits the balance and notifies. Throws ApiError 409
+// txid-reused when the tx was already credited (either flow).
+async function creditUsdtDeposit(admin, db, uid, network, txid, amount, extra) {
+  const chainRef = db
+    .collection("usdt_chain_txns")
+    .doc(network + "_" + txid.replace(/^0x/, ""));
+  const depositRef = db.collection("deposits").doc();
+  const pushQueue = [];
+  await db.runTransaction(async (tx) => {
+    const chainSnap = await tx.get(chainRef);
+    if (chainSnap.exists) {
+      throw new ApiError(
+        409,
+        "This transaction has already been used for a deposit. No amount credited again.",
+        "txid-reused"
+      );
+    }
+    const userDataByUid = new Map();
+    const memberData = await txReadUser(tx, db, userDataByUid, uid);
+    if (!memberData) throw new ApiError(404, "Member account not found.");
+    tx.create(chainRef, {
+      uid,
+      network,
+      txid,
+      amount,
+      depositId: depositRef.id,
+      createdAt: serverTimestamp(admin),
+    });
+    tx.set(depositRef, {
+      uid,
+      amount,
+      method: "USDT",
+      gateway: "usdt",
+      autoDeposit: true,
+      source: "gateway",
+      status: "approved",
+      txid,
+      network,
+      ...(extra || {}),
+      reviewedAt: serverTimestamp(admin),
+      reviewedBy: "usdt-verify",
+      createdAt: serverTimestamp(admin),
+      updatedAt: serverTimestamp(admin),
+    });
+    const deltas = new Map();
+    addDelta(deltas, uid, amount);
+    txApplyBalanceDeltas(tx, db, admin, userDataByUid, deltas);
+    txNotify(
+      tx, db, admin, uid,
+      "Deposit approved",
+      money(amount) + " USDT deposit added to your balance.",
+      pushQueue
+    );
+  });
+  await flushPushQueue(admin, db, pushQueue);
+  return depositRef;
+}
+
+function usdtReceivingAddressOr503(res, settings) {
+  const network = usdtNetwork(settings);
+  const receivingAddress = isNonEmptyString(settings.usdtReceivingAddress)
+    ? settings.usdtReceivingAddress.trim()
+    : "";
+  if (!receivingAddress || !isValidUsdtAddress(network, receivingAddress)) {
+    res.status(503).json({
+      ok: false,
+      error:
+        "USDT deposit address is not configured. Admin must set it in Settings first.",
+      reason: "usdt-not-configured",
+    });
+    return null;
+  }
+  return { network, receivingAddress };
+}
+
 // POST /api/usdt/verify-deposit
 // Body: { txid, amount } — network + receiving address come from settings
 // (server-side). On success, ONE transaction records the txid create-only
@@ -2729,18 +2994,9 @@ app.post("/api/usdt/verify-deposit", async (req, res) => {
 
   try {
     const settings = await readSettings(db);
-    const network = usdtNetwork(settings);
-    const receivingAddress = isNonEmptyString(settings.usdtReceivingAddress)
-      ? settings.usdtReceivingAddress.trim()
-      : "";
-    if (!receivingAddress || !isValidUsdtAddress(network, receivingAddress)) {
-      return res.status(503).json({
-        ok: false,
-        error:
-          "USDT deposit address is not configured. Admin must set it in Settings first.",
-        reason: "usdt-not-configured",
-      });
-    }
+    const configured = usdtReceivingAddressOr503(res, settings);
+    if (!configured) return;
+    const { network, receivingAddress } = configured;
     const txid =
       network === "bep20"
         ? rawTxid.toLowerCase()
@@ -2775,57 +3031,9 @@ app.post("/api/usdt/verify-deposit", async (req, res) => {
       );
     }
 
-    const chainRef = db
-      .collection("usdt_chain_txns")
-      .doc(network + "_" + txid.replace(/^0x/, ""));
-    const depositRef = db.collection("deposits").doc();
-    const pushQueue = [];
-    await db.runTransaction(async (tx) => {
-      const chainSnap = await tx.get(chainRef);
-      if (chainSnap.exists) {
-        throw new ApiError(
-          409,
-          "This transaction has already been used for a deposit. No amount credited again.",
-          "txid-reused"
-        );
-      }
-      const userDataByUid = new Map();
-      const memberData = await txReadUser(tx, db, userDataByUid, uid);
-      if (!memberData) throw new ApiError(404, "Member account not found.");
-      tx.create(chainRef, {
-        uid,
-        network,
-        txid,
-        amount,
-        depositId: depositRef.id,
-        createdAt: serverTimestamp(admin),
-      });
-      tx.set(depositRef, {
-        uid,
-        amount,
-        method: "USDT",
-        gateway: "usdt",
-        autoDeposit: true,
-        source: "gateway",
-        status: "approved",
-        txid,
-        network,
-        reviewedAt: serverTimestamp(admin),
-        reviewedBy: "usdt-verify",
-        createdAt: serverTimestamp(admin),
-        updatedAt: serverTimestamp(admin),
-      });
-      const deltas = new Map();
-      addDelta(deltas, uid, amount);
-      txApplyBalanceDeltas(tx, db, admin, userDataByUid, deltas);
-      txNotify(
-        tx, db, admin, uid,
-        "Deposit approved",
-        money(amount) + " USDT deposit added to your balance.",
-        pushQueue
-      );
+    const depositRef = await creditUsdtDeposit(admin, db, uid, network, txid, amount, {
+      verifyMethod: "txid",
     });
-    await flushPushQueue(admin, db, pushQueue);
     return res.json({
       ok: true,
       paid: true,
@@ -2845,6 +3053,121 @@ app.post("/api/usdt/verify-deposit", async (req, res) => {
       });
     }
     return sendApiError(res, err, "usdt-verify-deposit");
+  }
+});
+
+
+// POST /api/usdt/verify-deposit-by-sender
+// Body: { amount, senderAddress } — no txid. Server scans recent USDT
+// transfers from senderAddress to the admin receiving address with the
+// exact amount and credits the oldest UNUSED match (one per request).
+// No match credits nothing and burns nothing.
+app.post("/api/usdt/verify-deposit-by-sender", async (req, res) => {
+  const ctx = requireAdmin(res, "USDT deposit verification");
+  if (!ctx) return;
+  const { admin, db } = ctx;
+
+  const uid = await authenticate(req, res, admin);
+  if (!uid) return;
+
+  const body = req.body || {};
+  const amount = round2(Number(body.amount));
+  const senderAddress = isNonEmptyString(body.senderAddress)
+    ? body.senderAddress.trim()
+    : "";
+  if (
+    !senderAddress ||
+    !Number.isFinite(amount) ||
+    amount <= 0 ||
+    amount > USDT_DEPOSIT_MAX_AMOUNT ||
+    Math.abs(Number(body.amount) - amount) > 0.000001
+  ) {
+    return res.status(400).json({
+      ok: false,
+      error:
+        "Expected { amount: number > 0 (max " + USDT_DEPOSIT_MAX_AMOUNT +
+        ", 2 decimals tak), senderAddress }.",
+    });
+  }
+
+  const lastScanAt = usdtSenderScanLastAt.get(uid) || 0;
+  if (Date.now() - lastScanAt < 8000) {
+    return res.status(429).json({
+      ok: false,
+      error: "Thora ruk kar dobara try karo — payment search abhi chal rahi hai ya abhi hui hai.",
+      reason: "rate-limited",
+    });
+  }
+  usdtSenderScanLastAt.set(uid, Date.now());
+
+  try {
+    const settings = await readSettings(db);
+    const configured = usdtReceivingAddressOr503(res, settings);
+    if (!configured) return;
+    const { network, receivingAddress } = configured;
+    if (!isValidUsdtAddress(network, senderAddress)) {
+      return res.status(400).json({
+        ok: false,
+        error:
+          network === "bep20"
+            ? "Sender address theek nahi hai — BEP20 wallet address likho (0x se shuru, 42 characters)."
+            : "Sender address theek nahi hai — TRC20 wallet address likho (T se shuru).",
+        reason: "invalid-sender-address",
+      });
+    }
+    const senderIsAdmin =
+      network === "bep20"
+        ? senderAddress.toLowerCase() === receivingAddress.toLowerCase()
+        : tronAddressEquals(senderAddress, receivingAddress);
+    if (senderIsAdmin) {
+      return res.status(400).json({
+        ok: false,
+        error: "Ye Admin ka apna deposit address hai — apne wallet ka address likho jis se USDT bheja tha.",
+        reason: "invalid-sender-address",
+      });
+    }
+
+    const candidateTxids =
+      network === "bep20"
+        ? await scanBep20SenderTransfers(senderAddress, receivingAddress, amount)
+        : await scanTrc20SenderTransfers(senderAddress, receivingAddress, amount);
+
+    // Oldest unused match wins; a reused tx (either flow) is skipped, and
+    // the create-only record inside creditUsdtDeposit is the final guard
+    // against double credit under races.
+    for (const txid of candidateTxids.slice(0, 20)) {
+      try {
+        const depositRef = await creditUsdtDeposit(admin, db, uid, network, txid, amount, {
+          verifyMethod: "sender-address",
+          senderAddress,
+        });
+        return res.json({
+          ok: true,
+          paid: true,
+          status: "approved",
+          amount,
+          paymentId: depositRef.id,
+          txid,
+          network,
+        });
+      } catch (err) {
+        if (
+          err instanceof ApiError && err.reason === "txid-reused" ||
+          err && (err.code === 6 || /already exists/i.test(err.message || ""))
+        ) {
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    throw new ApiError(
+      404,
+      "Payment nahi mili — amount aur sender address check karo. Agar abhi bheja hai to kuch minutes baad dobara try karo. Binance/exchange se bheja hai to txid wala tareeqa use karo. Koi amount credit nahi hua.",
+      "payment-not-found"
+    );
+  } catch (err) {
+    return sendApiError(res, err, "usdt-verify-deposit-by-sender");
   }
 });
 
