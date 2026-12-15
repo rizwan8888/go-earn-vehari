@@ -33,6 +33,7 @@ const PORT = process.env.PORT || 3000;
 
 app.disable("x-powered-by");
 app.use("/api/store/claim", express.json({ limit: "1.2mb" })); // claim screenshot data URL
+app.use("/api/resubmit-proof", express.json({ limit: "1.2mb" })); // revised proof screenshot data URL
 app.use(express.json({ limit: "64kb" }));
 // Malformed JSON body -> 400 JSON (never Express's default HTML error page).
 app.use((err, req, res, next) => {
@@ -355,8 +356,32 @@ async function txReadUser(tx, db, userDataByUid, uid) {
   return data;
 }
 
+// Submissions still occupying a slot on a task (pending rating or
+// needs-revise), excluding one id. Used so a task never finishes and
+// refunds its leftover escrow while a revise is still outstanding.
+async function txOutstandingCount(tx, db, taskId, excludeId) {
+  const snap = await tx.get(
+    db.collection("task_submissions").where("taskId", "==", taskId).limit(1000)
+  );
+  let count = 0;
+  snap.docs.forEach((doc) => {
+    if (doc.id === excludeId) return;
+    const status = String((doc.data() || {}).status || "").toLowerCase();
+    if (status === "pending" || status === "revise") count++;
+  });
+  return count;
+}
+
+function cleanReviseReason(value) {
+  return typeof value === "string" ? value.trim().slice(0, 500) : "";
+}
+
 // POST /api/poster-settle
-// Body: { submissionId, decision: "approve" | "reject" }
+// Body: { submissionId, decision: "approve" | "reject" | "revise", reason? }
+// "revise" (Needs Revise) asks the worker to fix and resubmit the same
+// submission: no money moves, the slot/escrow stay held. Approve is
+// only from pending (never directly from revise without new proof);
+// reject is allowed from pending or revise.
 // The poster approves/rejects a submission on their own task. Approval
 // pays the worker from the escrow held at posting, pays the 10% referral
 // commission from the held commission pool (to the referrer, or back to
@@ -365,7 +390,7 @@ async function txReadUser(tx, db, userDataByUid, uid) {
 // Internal transaction shared with the auto-approve sweep: actorUid is the
 // poster's uid for manual review, or "system" for poster auto-approve
 // (poster check skipped, poster also notified).
-async function posterSettleTx(tx, admin, db, { submissionId, decision, actorUid, pushQueue }) {
+async function posterSettleTx(tx, admin, db, { submissionId, decision, reason, actorUid, pushQueue }) {
   const submissionRef = db.collection("task_submissions").doc(submissionId);
   const submissionSnap = await tx.get(submissionRef);
   if (!submissionSnap.exists) throw new ApiError(404, "Submission not found.");
@@ -380,14 +405,69 @@ async function posterSettleTx(tx, admin, db, { submissionId, decision, actorUid,
   if (actorUid !== "system" && task.postedBy !== actorUid) {
     throw new ApiError(403, "Only the member who posted this task can review its submissions.");
   }
-  if (submission.status !== "pending") {
+  const subStatus = String(submission.status || "").toLowerCase();
+  const reviewable = decision === "reject"
+    ? subStatus === "pending" || subStatus === "revise"
+    : subStatus === "pending";
+  if (!reviewable) {
     throw new ApiError(409, "This submission has already been reviewed.", "already-reviewed");
   }
 
   const workerUid = submission.uid || "";
   const taskTitle = task.title || submission.taskTitle || "your task";
 
+  if (decision === "revise") {
+    const reviseReason = cleanReviseReason(reason);
+    if (!reviseReason) {
+      throw new ApiError(400, "Revise ki wajah likhna zaroori hai.", "reason-required");
+    }
+    tx.update(submissionRef, {
+      status: "revise",
+      reviseReason,
+      revisedAt: serverTimestamp(admin),
+      reviseCount: Math.floor(num(submission.reviseCount, 0)) + 1,
+      reviewedBy: actorUid,
+      updatedAt: serverTimestamp(admin),
+    });
+    txNotify(
+      tx, db, admin, workerUid,
+      "Proof revise karo",
+      'Proof revise karo: ' + reviseReason + ' ("' + taskTitle +
+        '"). My submissions se dobara proof bhejo.'
+    , pushQueue);
+    return {
+      decision, submissionId,
+      workerReward: 0, commission: 0, commissionTo: null, taskClosed: false,
+    };
+  }
+
   if (decision === "reject") {
+    // If the worker count was already reached and this was the last
+    // outstanding slot, finish the task and refund leftover holds now
+    // (approval deliberately did not close it while revise/pending
+    // submissions were outstanding).
+    const workerCount = Math.floor(num(task.workerCount, 0));
+    const approvedSoFar = Math.floor(num(task.approvedCount, 0));
+    const outstanding = await txOutstandingCount(tx, db, submission.taskId, submissionId);
+    const taskClosed = workerCount > 0 && approvedSoFar >= workerCount && outstanding === 0;
+    const refund = taskClosed
+      ? round2(num(task.escrowHeld, 0) + num(task.commissionHold, 0)) : 0;
+    let posterData = null;
+    if (refund > 0) {
+      const userDataByUid = new Map();
+      posterData = await txReadUser(tx, db, userDataByUid, task.postedBy);
+      if (posterData) {
+        const deltas = new Map();
+        addDelta(deltas, task.postedBy, refund);
+        txApplyBalanceDeltas(tx, db, admin, userDataByUid, deltas);
+      }
+    }
+    if (taskClosed) {
+      tx.update(taskRef, {
+        status: "finished", escrowHeld: 0, commissionHold: 0,
+        updatedAt: serverTimestamp(admin),
+      });
+    }
     tx.update(submissionRef, {
       status: "rejected",
       reviewedAt: serverTimestamp(admin),
@@ -401,7 +481,7 @@ async function posterSettleTx(tx, admin, db, { submissionId, decision, actorUid,
     , pushQueue);
     return {
       decision, submissionId,
-      workerReward: 0, commission: 0, commissionTo: null, taskClosed: false,
+      workerReward: 0, commission: 0, commissionTo: null, taskClosed,
     };
   }
 
@@ -412,7 +492,8 @@ async function posterSettleTx(tx, admin, db, { submissionId, decision, actorUid,
   const commissionHold = num(task.commissionHold, 0);
   const workerCount = Math.floor(num(task.workerCount, 0));
   const approvedCount = Math.floor(num(task.approvedCount, 0)) + 1;
-  const taskClosed = workerCount > 0 && approvedCount >= workerCount;
+  const outstanding = await txOutstandingCount(tx, db, submission.taskId, submissionId);
+  const taskClosed = workerCount > 0 && approvedCount >= workerCount && outstanding === 0;
   // Defensive: the poster already paid the full hold at posting, so a
   // short/missing escrow field (legacy tasks) never blocks approval —
   // pools just floor at 0.
@@ -512,17 +593,19 @@ app.post("/api/poster-settle", async (req, res) => {
   const body = req.body || {};
   const submissionId = isNonEmptyString(body.submissionId) ? body.submissionId.trim() : "";
   const decision = body.decision;
-  if (!submissionId || (decision !== "approve" && decision !== "reject")) {
+  const reason = cleanReviseReason(body.reason);
+  if (!submissionId || !["approve", "reject", "revise"].includes(decision) ||
+      (decision === "revise" && !reason)) {
     return res.status(400).json({
       ok: false,
-      error: 'Expected { submissionId, decision: "approve" | "reject" }.',
+      error: 'Expected { submissionId, decision: "approve" | "reject" | "revise", reason (revise par zaroori) }.',
     });
   }
 
   try {
     const pushQueue = [];
     const result = await db.runTransaction((tx) =>
-      posterSettleTx(tx, admin, db, { submissionId, decision, actorUid: uid, pushQueue })
+      posterSettleTx(tx, admin, db, { submissionId, decision, reason, actorUid: uid, pushQueue })
     );
     await flushPushQueue(admin, db, pushQueue);
     if (result.escrowShort) {
@@ -535,6 +618,97 @@ app.post("/api/poster-settle", async (req, res) => {
     return res.json({ ok: true, ...result });
   } catch (err) {
     return sendApiError(res, err, "poster-settle");
+  }
+});
+
+// POST /api/resubmit-proof
+// Body: { submissionId, screenshotUrl, textProof }
+// Worker resubmits the SAME submission after Needs Revise: status goes
+// back to pending with the new proof, previous revise reason is kept
+// for the reviewer, and createdAt moves to the resubmit time so the
+// auto-approve timer restarts from the new proof (original kept in
+// originalCreatedAt). Server-side so no Firestore Rules change is
+// needed; ownership + status are re-checked in the transaction.
+// Double-tap safe: an already-resubmitted (pending) submission returns
+// ok without overwriting the proof again.
+app.post("/api/resubmit-proof", async (req, res) => {
+  const ctx = requireAdmin(res, "Proof resubmission");
+  if (!ctx) return;
+  const { admin, db } = ctx;
+
+  const uid = await authenticate(req, res, admin);
+  if (!uid) return;
+
+  const body = req.body || {};
+  const submissionId = isNonEmptyString(body.submissionId) ? body.submissionId.trim() : "";
+  const screenshotUrl = typeof body.screenshotUrl === "string" ? body.screenshotUrl : "";
+  const textProof = typeof body.textProof === "string" ? body.textProof.trim().slice(0, 5000) : "";
+  if (!submissionId || (!screenshotUrl && !textProof) || screenshotUrl.length > 1000000) {
+    return res.status(400).json({
+      ok: false,
+      error: "Expected { submissionId, screenshotUrl and/or textProof }.",
+    });
+  }
+
+  try {
+    const pushQueue = [];
+    const result = await db.runTransaction(async (tx) => {
+      const submissionRef = db.collection("task_submissions").doc(submissionId);
+      const submissionSnap = await tx.get(submissionRef);
+      if (!submissionSnap.exists) throw new ApiError(404, "Submission not found.");
+      const submission = submissionSnap.data();
+      if (submission.uid !== uid) {
+        throw new ApiError(403, "Ye submission tumhari nahi hai.");
+      }
+      const status = String(submission.status || "").toLowerCase();
+      if (status === "pending" && submission.previousReviseReason) {
+        return { resubmitted: false, alreadyResubmitted: true };
+      }
+      if (status !== "revise") {
+        throw new ApiError(409, "Ye submission revise par nahi hai.", "not-revise");
+      }
+      if (!submission.taskId) throw new ApiError(404, "Task not found.");
+      const taskRef = db.collection("tasks").doc(submission.taskId);
+      const taskSnap = await tx.get(taskRef);
+      if (!taskSnap.exists) throw new ApiError(404, "Task not found.");
+      const task = taskSnap.data();
+      const taskStatus = String(task.status || "active").toLowerCase();
+      if (["closed", "finished", "completed", "hidden", "deleted"].includes(taskStatus)) {
+        throw new ApiError(409, "Ye task band ho chuki hai — proof dobara nahi bhej sakte.", "task-closed");
+      }
+
+      const update = {
+        status: "pending",
+        screenshotUrl,
+        textProof,
+        previousReviseReason: submission.reviseReason || "",
+        reviseReason: "",
+        resubmittedAt: serverTimestamp(admin),
+        createdAt: serverTimestamp(admin),
+        updatedAt: serverTimestamp(admin),
+        reward: round2(num(task.reward, num(submission.reward, 0))),
+      };
+      if (!submission.originalCreatedAt && submission.createdAt) {
+        update.originalCreatedAt = submission.createdAt;
+      }
+      tx.update(submissionRef, update);
+
+      const notifyUid = task.postedBy || task.createdByAdmin || "";
+      if (notifyUid && notifyUid !== uid) {
+        txNotify(
+          tx, db, admin, notifyUid,
+          "Proof dobara aa gaya",
+          'Worker ne "' + (task.title || submission.taskTitle || "task") +
+            '" ka proof revise karke dobara bhej diya hai — review karo.',
+          pushQueue
+        );
+      }
+      return { resubmitted: true, alreadyResubmitted: false };
+    });
+    await flushPushQueue(admin, db, pushQueue);
+    return res.json({ ok: true, submissionId, ...result });
+  } catch (err) {
+    return sendApiError(res, err, "resubmit-proof");
   }
 });
 
@@ -628,7 +802,7 @@ app.post("/api/upgrade-bonus-settle", async (req, res) => {
 // deposits are refused — Phase 3 verifies those with the gateway itself.
 // Internal transaction shared with the auto-approve sweep (actorUid
 // "system"); withdrawals are never swept.
-async function staffReviewTx(tx, admin, db, { kind, id, decision, actorUid, pushQueue }) {
+async function staffReviewTx(tx, admin, db, { kind, id, decision, reason, actorUid, pushQueue }) {
   // actorUid "system" = auto-approve sweep (no caller document; the
   // sweep only ever approves manual deposits + admin-task submissions,
   // and the gateway/poster guards below still apply).
@@ -641,6 +815,11 @@ async function staffReviewTx(tx, admin, db, { kind, id, decision, actorUid, push
     }
   }
 
+  const collections = {
+    submission: "task_submissions",
+    deposit: "deposits",
+    withdrawal: "withdraws",
+  };
   const targetRef = db.collection(collections[kind]).doc(id);
   const targetSnap = await tx.get(targetRef);
   if (!targetSnap.exists) throw new ApiError(404, "Record not found.");
@@ -662,14 +841,46 @@ async function staffReviewTx(tx, admin, db, { kind, id, decision, actorUid, push
     if (task.postedBy) {
       throw new ApiError(403, "Poster tasks are reviewed by the poster, not staff.");
     }
-    if (target.status !== "pending") {
+    const subStatus = String(target.status || "").toLowerCase();
+    const reviewable = decision === "reject"
+      ? subStatus === "pending" || subStatus === "revise"
+      : subStatus === "pending";
+    if (!reviewable) {
       throw new ApiError(409, "This submission has already been reviewed.", "already-reviewed");
     }
 
     const workerUid = target.uid || "";
     const taskTitle = task.title || target.taskTitle || "your task";
 
+    if (decision === "revise") {
+      const reviseReason = cleanReviseReason(reason);
+      if (!reviseReason) {
+        throw new ApiError(400, "Revise ki wajah likhna zaroori hai.", "reason-required");
+      }
+      tx.update(targetRef, {
+        status: "revise",
+        reviseReason,
+        revisedAt: serverTimestamp(admin),
+        reviseCount: Math.floor(num(target.reviseCount, 0)) + 1,
+        reviewedBy: actorUid,
+        updatedAt: serverTimestamp(admin),
+      });
+      txNotify(
+        tx, db, admin, workerUid,
+        "Proof revise karo",
+        'Proof revise karo: ' + reviseReason + ' ("' + taskTitle +
+          '"). My submissions se dobara proof bhejo.'
+      , pushQueue);
+      return;
+    }
+
     if (decision === "reject") {
+      const workerCount = Math.floor(num(task.workerCount, 0));
+      const approvedSoFar = Math.floor(num(task.approvedCount, 0));
+      const outstanding = await txOutstandingCount(tx, db, target.taskId, id);
+      if (workerCount > 0 && approvedSoFar >= workerCount && outstanding === 0) {
+        tx.update(taskRef, { status: "finished", updatedAt: serverTimestamp(admin) });
+      }
       tx.update(targetRef, { status: "rejected", ...reviewedFields });
       txNotify(
         tx, db, admin, workerUid,
@@ -683,7 +894,8 @@ async function staffReviewTx(tx, admin, db, { kind, id, decision, actorUid, push
     const commission = round2(reward * 0.1);
     const workerCount = Math.floor(num(task.workerCount, 0));
     const approvedCount = Math.floor(num(task.approvedCount, 0)) + 1;
-    const taskClosed = workerCount > 0 && approvedCount >= workerCount;
+    const outstanding = await txOutstandingCount(tx, db, target.taskId, id);
+    const taskClosed = workerCount > 0 && approvedCount >= workerCount && outstanding === 0;
 
     const userDataByUid = new Map();
     if (caller) userDataByUid.set(actorUid, caller);
@@ -856,19 +1068,21 @@ app.post("/api/staff-review", async (req, res) => {
     deposit: "deposits",
     withdrawal: "withdraws",
   };
-  if (!collections[kind] || !id || (decision !== "approve" && decision !== "reject")) {
+  const reason = cleanReviseReason(body.reason);
+  if (!collections[kind] || !id || !["approve", "reject", "revise"].includes(decision) ||
+      (decision === "revise" && (kind !== "submission" || !reason))) {
     return res.status(400).json({
       ok: false,
       error:
         'Expected { kind: "submission" | "deposit" | "withdrawal", id, ' +
-        'decision: "approve" | "reject" }.',
+        'decision: "approve" | "reject" | "revise" (revise sirf submission, reason zaroori) }.',
     });
   }
 
   try {
     const pushQueue = [];
     await db.runTransaction((tx) =>
-      staffReviewTx(tx, admin, db, { kind, id, decision, actorUid: uid, pushQueue })
+      staffReviewTx(tx, admin, db, { kind, id, decision, reason, actorUid: uid, pushQueue })
     );
     await flushPushQueue(admin, db, pushQueue);
     return res.json({ ok: true, kind, decision, id });
@@ -2999,7 +3213,9 @@ async function runAutoApproveSweep(admin, db) {
     }
 
     // (1b) + (2) Pending submissions: admin tasks use the timer, poster
-    // tasks use their own autoApproveDays.
+    // tasks use their own autoApproveDays. Needs-revise submissions are
+    // never swept (query is status == "pending" only, and the settle
+    // transactions re-check pending before approving).
     const submissionsSnap = await db
       .collection("task_submissions")
       .where("status", "==", "pending")

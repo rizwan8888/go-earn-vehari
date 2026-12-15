@@ -118,9 +118,19 @@ html[data-theme="dark"] .badge.upgraded { background: #451a03; color: #fcd34d; }
 .pill.pending { background: #fef3c7; color: #92400e; }
 .pill.approved, .pill.credited { background: #dcfce7; color: #166534; }
 .pill.rejected { background: #fee2e2; color: #991b1b; }
+.pill.revise { background: #ffedd5; color: #9a3412; }
 html[data-theme="dark"] .pill.pending { background: #451a03; color: #fcd34d; }
 html[data-theme="dark"] .pill.approved, html[data-theme="dark"] .pill.credited { background: #052e16; color: #86efac; }
 html[data-theme="dark"] .pill.rejected { background: #450a0a; color: #fca5a5; }
+html[data-theme="dark"] .pill.revise { background: #431407; color: #fdba74; }
+.revise-box {
+  margin-top: 10px; padding: 10px 12px; border-radius: 12px;
+  background: #fff7ed; color: #9a3412; font-size: 14px;
+  border: 1px solid #fed7aa; word-break: break-word;
+}
+html[data-theme="dark"] .revise-box {
+  background: #431407; color: #fdba74; border-color: #7c2d12;
+}
 .chips { display: flex; gap: 8px; flex-wrap: wrap; }
 .chip {
   border: 1px solid var(--border); background: var(--surface); color: var(--text);

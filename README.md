@@ -183,6 +183,17 @@ Banaya gaya:
   - `POST /api/upgrade-bonus-settle` — upgrade ke baad client call karta
     hai; pending sign-up referral ho to referrer ko $1 bonus ek baar,
     dobara call par kuch nahi hota.
+  - **Needs Revise flow:** poster/admin/employee review mein Approve/Reject
+    ke saath **Needs Revise** button hai — wajah likhna zaroori hai, worker
+    ko notification jati hai, paisa nahi hilta, slot/escrow held rehta hai.
+    Worker My submissions (filter: All Tasks / Satisfied / Not Satisfied /
+    Pending Rating / Needs Revise) se "Dobara proof bhejo" karke wahi
+    submission update karta hai (`POST /api/resubmit-proof`, status wapas
+    Pending Rating, purani wajah reviewer ko dikhti hai, auto-approve timer
+    resubmit time se dobara). Approve sirf Pending Rating se hota hai;
+    Needs Revise se sirf Reject ho sakta hai. Task tab tak finished/escrow
+    refund nahi hota jab tak pending/revise submissions baqi hon, aur
+    auto-approve sweep Needs Revise ko kabhi approve nahi karti.
   - `POST /api/staff-review` — employee/admin review: admin-task
     submission (worker reward + referrer 10% admin balance se; admin
     balance kam ho to refuse, kuch change nahi), manual deposit credit

@@ -139,6 +139,37 @@
     const label = s.charAt(0).toUpperCase() + s.slice(1);
     return '<span class="pill ' + esc(s) + '">' + esc(label) + "</span>";
   };
+  // SproutGigs-style submission status labels (Finished Tasks filter):
+  // Satisfied = approved, Not Satisfied = rejected,
+  // Pending Rating = pending, Needs Revise = revise.
+  // submission-status:start
+  const SUBMISSION_STATUS_LABELS = {
+    approved: "Satisfied",
+    rejected: "Not Satisfied",
+    pending: "Pending Rating",
+    revise: "Needs Revise",
+  };
+  const submissionStatusLabel = (status) =>
+    SUBMISSION_STATUS_LABELS[String(status || "pending").toLowerCase()] ||
+    String(status || "pending");
+  const isOutstandingStatus = (status) =>
+    ["pending", "revise"].includes(String(status || "").toLowerCase());
+  // submission-status:end
+  const submissionPill = (status) => {
+    const st = String(status || "pending").toLowerCase();
+    return '<span class="pill ' + esc(st) + '">' +
+      esc(submissionStatusLabel(st)) + "</span>";
+  };
+  const reviseReasonHtml = (s) => {
+    const st = String((s && s.status) || "").toLowerCase();
+    if (st === "revise" && s.reviseReason)
+      return '<div class="revise-box"><strong>Needs Revise:</strong> ' +
+        esc(s.reviseReason) + "</div>";
+    if (st === "pending" && s.previousReviseReason)
+      return '<div class="revise-box muted">Pehle revise manga tha: ' +
+        esc(s.previousReviseReason) + "</div>";
+    return "";
+  };
 
   let toastTimer = null;
   function toast(msg) {
@@ -230,7 +261,7 @@
   }
   const mySubsForTask = (taskId) => S.mySubmissions.filter((s) => s.taskId === taskId);
   const positionsTaken = (taskId) =>
-    mySubsForTask(taskId).filter((s) => ["pending", "approved"].includes(String(s.status).toLowerCase())).length;
+    mySubsForTask(taskId).filter((s) => ["pending", "revise", "approved"].includes(String(s.status).toLowerCase())).length;
 
   // -------------------------------------------------------------- data load
   async function safeGet(promise, fallback) {
@@ -479,6 +510,8 @@
     const maxPos = Number(t.maxPos) || 1;
     const taken = positionsTaken(t.id);
     const maxed = taken >= maxPos;
+    const reviseSub = mySubsForTask(t.id).find(
+      (s) => String(s.status).toLowerCase() === "revise");
     return '<article class="card task-card" data-action="open-task" data-id="' + esc(t.id) +
       '" role="button" tabindex="0" aria-label="' + esc((t.title || "Task") + " — submit proof") + '">' +
       '<div class="row spread" style="align-items:flex-start"><h3 class="task-title">' +
@@ -494,7 +527,9 @@
         ? '<ol class="steps small">' + steps.map((s) => "<li>" + esc(s) + "</li>").join("") + "</ol>"
         : "") +
       '<div class="task-open-hint">' +
-        (maxed ? "Positions puri ho chuki hain (" + maxPos + ")" : "Tap karo — proof submit karo ›") +
+        (reviseSub ? "Needs Revise — tap karke dobara proof bhejo ›"
+          : maxed ? "Positions puri ho chuki hain (" + maxPos + ")"
+          : "Tap karo — proof submit karo ›") +
       "</div>" +
       "</article>";
   }
@@ -562,7 +597,7 @@
   function tasksView() {
     const live = liveTasks();
     const shown = live.filter((t) => S.categoryFilter === "all" || taskCategory(t) === S.categoryFilter);
-    const subCounts = { all: S.mySubmissions.length, pending: 0, approved: 0, rejected: 0 };
+    const subCounts = { all: S.mySubmissions.length, pending: 0, approved: 0, rejected: 0, revise: 0 };
     S.mySubmissions.forEach((s) => {
       const k = String(s.status || "").toLowerCase();
       if (k in subCounts) subCounts[k]++;
@@ -572,12 +607,19 @@
     );
     const subsHtml = shownSubs.map((s) => {
       const task = S.tasks.find((t) => t.id === s.taskId);
+      const isRevise = String(s.status).toLowerCase() === "revise";
       return '<article class="card"><div class="row spread"><strong>' +
-        esc(s.taskTitle || (task && task.title) || "Task") + "</strong>" + statusPill(s.status) + "</div>" +
+        esc(s.taskTitle || (task && task.title) || "Task") + "</strong>" + submissionPill(s.status) + "</div>" +
         '<div class="small muted">' + esc(fmtDate(s.createdAt)) +
         (s.reward != null ? " · " + money(s.reward) : "") + "</div>" +
+        reviseReasonHtml(s) +
         (s.screenshotUrl ? '<img class="thumb" alt="Proof screenshot" src="' + esc(s.screenshotUrl) + '" />' : "") +
         (s.textProof ? '<p class="small" style="margin:8px 0 0">' + esc(s.textProof) + "</p>" : "") +
+        (isRevise
+          ? '<button class="btn block" style="margin-top:12px" data-action="open-revise" data-id="' +
+            esc(s.id) + '" data-task="' + esc(s.taskId) + '"' +
+            (S.busy ? " disabled" : "") + ">Dobara proof bhejo</button>"
+          : "") +
         "</article>";
     }).join("");
     return (
@@ -594,13 +636,14 @@
       "</section>" +
       '<section><h2 style="margin:0 0 10px">My submissions</h2>' +
         chipsHtml("submission", [
-          ["all", "All", subCounts.all],
-          ["pending", "Pending", subCounts.pending],
-          ["approved", "Approved", subCounts.approved],
-          ["rejected", "Rejected", subCounts.rejected],
+          ["all", "All Tasks", subCounts.all],
+          ["approved", "Satisfied", subCounts.approved],
+          ["rejected", "Not Satisfied", subCounts.rejected],
+          ["pending", "Pending Rating", subCounts.pending],
+          ["revise", "Needs Revise", subCounts.revise],
         ], S.submissionFilter) +
         '<div class="list" style="margin-top:10px">' +
-        (subsHtml || '<div class="card empty">No ' + esc(S.submissionFilter === "all" ? "" : S.submissionFilter + " ") + "submissions.</div>") +
+        (subsHtml || '<div class="card empty">Is filter mein koi submission nahi.</div>') +
         "</div></section>"
     );
   }
@@ -705,8 +748,12 @@
         ? "upload a clear screenshot"
         : "type your text proof") +
       (r.required ? "" : " (optional)"));
+    const reviseSub = S.sheet && S.sheet.submissionId
+      ? S.mySubmissions.find((x) => x.id === S.sheet.submissionId) : null;
     return '<h2 class="sg-title">' + esc(task.title || "Task") + "</h2>" +
       '<p class="muted small">Reward: <strong>+' + money(task.reward) + "</strong></p>" +
+      (reviseSub ? reviseReasonHtml(reviseSub) +
+        '<p class="muted small">Proof theek karke dobara bhejo — ye wahi submission update hogi, nayi nahi banegi.</p>' : "") +
       posterProfileBoxHtml(task) +
       '<section class="sg-section">' + sgHead("What is expected from freelancers?") +
         '<ol class="sg-list">' + expected.map((s) => "<li>" + esc(s) + "</li>").join("") + "</ol></section>" +
@@ -716,7 +763,9 @@
       '<div class="row" style="margin-top:16px">' +
         '<button class="btn ghost" data-action="close-sheet" style="flex:1">CANCEL</button>' +
         '<button class="btn" data-action="submit-proof" data-id="' + esc(task.id) + '" style="flex:1;background:var(--green);color:#fff" ' +
-        (S.busy ? "disabled" : "") + ">SUBMIT PROOFS</button></div>";
+        (S.busy ? "disabled" : "") + ">" +
+        (S.sheet && S.sheet.submissionId ? "DOBARA PROOF BHEJO" : "SUBMIT PROOFS") +
+        "</button></div>";
   }
 
   // Compress screenshot to a data URL that fits a Firestore document (<1MB).
@@ -747,8 +796,9 @@
   async function submitProof(taskId) {
     const task = S.tasks.find((t) => t.id === taskId);
     if (!task || S.busy) return;
+    const reviseSubmissionId = (S.sheet && S.sheet.submissionId) || "";
     const maxPos = Number(task.maxPos) || 1;
-    if (positionsTaken(taskId) >= maxPos) {
+    if (!reviseSubmissionId && positionsTaken(taskId) >= maxPos) {
       toast("Is task par tumhari positions puri ho chuki hain (" + maxPos + ").");
       return;
     }
@@ -778,21 +828,32 @@
           if (value) textParts.push(value);
         }
       }
-      await db.collection("task_submissions").add({
-        taskId,
-        taskTitle: task.title || "",
-        reward: Number(task.reward) || 0,
-        uid: S.user.uid,
-        posterUid: task.postedBy || "",
-        workerName: (S.profile && S.profile.name) || "",
-        workerEmail: (S.profile && S.profile.email) || S.user.email || "",
-        screenshotUrl,
-        textProof: textParts.join("\n"),
-        status: "pending",
-        createdAt: TS(),
-      });
-      S.sheet = null;
-      toast("Proof submit ho gaya — review ka wait karo.");
+      if (reviseSubmissionId) {
+        await apiPost("/api/resubmit-proof", {
+          submissionId: reviseSubmissionId,
+          screenshotUrl,
+          textProof: textParts.join("\n"),
+        });
+        S.sheet = null;
+        S.submissionFilter = "pending";
+        toast("Dobara proof bhej diya — Pending Rating mein hai, review ka wait karo.");
+      } else {
+        await db.collection("task_submissions").add({
+          taskId,
+          taskTitle: task.title || "",
+          reward: Number(task.reward) || 0,
+          uid: S.user.uid,
+          posterUid: task.postedBy || "",
+          workerName: (S.profile && S.profile.name) || "",
+          workerEmail: (S.profile && S.profile.email) || S.user.email || "",
+          screenshotUrl,
+          textProof: textParts.join("\n"),
+          status: "pending",
+          createdAt: TS(),
+        });
+        S.sheet = null;
+        toast("Proof submit ho gaya — review ka wait karo.");
+      }
       await loadAll();
       S.tab = "tasks";
     } catch (err) {
@@ -870,7 +931,7 @@
       if (!(reward > 0)) return;
       const status = String(s.status || "").toLowerCase();
       const t = tsValue(s.createdAt);
-      if (status === "pending") { currentPending += reward; return; }
+      if (status === "pending" || status === "revise") { currentPending += reward; return; }
       if (status !== "approved" || !t) return; // bina date wali monthly bucket mein nahi
       const key = monthKey(new Date(t));
       if (key === currentKey) currentEarned += reward;
@@ -2153,17 +2214,64 @@
   const submissionTaskTitle = (s) => s.taskTitle || ((taskById(s.taskId) || {}).title) || "Task";
   const normStatus = (s) => String((s && s.status) || "pending").toLowerCase();
   function statusCounts(list) {
-    const c = { all: list.length, pending: 0, approved: 0, rejected: 0 };
+    const c = { all: list.length, pending: 0, approved: 0, rejected: 0, revise: 0 };
     list.forEach((x) => { const k = normStatus(x); if (k in c) c[k]++; });
     return c;
   }
   const filterByStatus = (list, f) => list.filter((x) => f === "all" || normStatus(x) === f);
-  function reviewChipsHtml(kind, list, active) {
+  function reviewChipsHtml(kind, list, active, submission) {
     const c = statusCounts(list);
+    if (submission) {
+      return chipsHtml(kind, [
+        ["all", "All Tasks", c.all],
+        ["approved", "Satisfied", c.approved],
+        ["rejected", "Not Satisfied", c.rejected],
+        ["pending", "Pending Rating", c.pending],
+        ["revise", "Needs Revise", c.revise],
+      ], active);
+    }
     return chipsHtml(kind, [
       ["all", "All", c.all], ["pending", "Pending", c.pending],
       ["approved", "Approved", c.approved], ["rejected", "Rejected", c.rejected],
     ], active);
+  }
+  // Review buttons for a submission: pending -> Reject / Needs Revise /
+  // Approve; revise -> sirf Reject (approve naye proof ke baghair nahi,
+  // worker dobara proof bhej raha hai).
+  function submissionReviewButtonsHtml(source, kind, s) {
+    const st = normStatus(s);
+    const decide = source === "poster"
+      ? 'data-action="poster-decide" data-id="' + esc(s.id) + '"'
+      : 'data-action="staff-decide" data-kind="' + kind + '" data-id="' + esc(s.id) + '"';
+    const reviseBtn = '<button class="btn secondary" data-action="open-revise-reason" data-source="' +
+      source + '" data-kind="' + (kind || "") + '" data-id="' + esc(s.id) +
+      '" style="flex:1" ' + (S.busy ? "disabled" : "") + ">Needs Revise</button>";
+    if (st === "pending") {
+      return '<div class="row wrap" style="margin-top:12px">' +
+        '<button class="btn ghost" ' + decide + ' data-decision="reject" style="flex:1" ' +
+        (S.busy ? "disabled" : "") + ">Reject</button>" + reviseBtn +
+        '<button class="btn success-btn" ' + decide + ' data-decision="approve" style="flex:1" ' +
+        (S.busy ? "disabled" : "") + ">Approve</button></div>";
+    }
+    if (st === "revise") {
+      return '<p class="small muted" style="margin-top:10px">Worker proof revise kar raha hai — ' +
+        "dobara proof aane par Pending Rating mein aa jayega.</p>" +
+        '<div class="row" style="margin-top:8px">' +
+        '<button class="btn ghost" ' + decide + ' data-decision="reject" style="flex:1" ' +
+        (S.busy ? "disabled" : "") + ">Reject</button></div>";
+    }
+    return "";
+  }
+  function reviseReasonSheetHtml() {
+    return "<h2>Needs Revise</h2>" +
+      '<p class="muted small">Worker ko wajah likho — kya theek karke dobara bhejna hai. ' +
+      "Paisa nahi katega, slot usi ke paas rahega.</p>" +
+      '<label class="field">Wajah<textarea id="revise-reason" maxlength="500" ' +
+      'placeholder="Maslan: Screenshot saaf nahi hai, dobara clear screenshot bhejo"></textarea></label>' +
+      '<div class="row" style="margin-top:16px">' +
+      '<button class="btn ghost" data-action="close-sheet" style="flex:1">CANCEL</button>' +
+      '<button class="btn" data-action="send-revise" style="flex:1" ' +
+      (S.busy ? "disabled" : "") + ">Revise maango</button></div>";
   }
   const proofMediaHtml = (s) =>
     (s.screenshotUrl ? '<img class="thumb review-thumb" alt="Proof screenshot" src="' + esc(s.screenshotUrl) + '" />' : "") +
@@ -2305,14 +2413,14 @@
     if (o.newWorkers < o.approved + o.pending)
       return "Workers " + (o.approved + o.pending) + " se kam nahi ho sakte — itne approved/pending hain.";
     if (o.pending > 0 && o.newRewardCents !== o.oldRewardCents)
-      return "Pending submissions hain — pehle unhein approve/reject karo, phir reward change hoga. Workers barha sakte ho.";
+      return "Pending/Needs Revise submissions hain — pehle unhein approve/reject karo, phir reward change hoga. Workers barha sakte ho.";
     if (o.deltaCents > o.balanceCents)
       return "Balance kam hai — edit ke liye " + money(o.deltaCents / 100) +
         " aur chahiye, balance " + money(o.balanceCents / 100) + " hai.";
     return null;
   }
   const pendingCountForTask = (taskId) =>
-    S.posterSubmissions.filter((s) => s.taskId === taskId && normStatus(s) === "pending").length;
+    S.posterSubmissions.filter((s) => s.taskId === taskId && isOutstandingStatus(s.status)).length;
   function editPreview() {
     const task = taskById(S.draft.taskId) || {};
     const approved = Math.max(0, Math.floor(approvedCount(task)) || 0);
@@ -2368,7 +2476,7 @@
         '<div class="small muted">Platform fee edit par dobara nahi lagegi aur wapas bhi nahi hogi. ' +
         "Approved workers ko mila paisa wapas nahi hoga.</div>" +
         (edit.pending > 0
-          ? '<div class="small muted">Pending submissions hain, is liye reward abhi change nahi hoga — ' +
+          ? '<div class="small muted">Pending/Needs Revise submissions hain, is liye reward abhi change nahi hoga — ' +
             "pehle unhein approve/reject karo. Workers barha sakte ho.</div>" : "") +
         '<div class="small muted">Current balance: ' + money((S.profile || {}).mainBalance) + "</div></div>"
       : admin
@@ -2420,7 +2528,7 @@
             '<input type="number" data-draft="workerCount" min="' + (edit ? Math.max(1, edit.approved + edit.pending) : 1) +
             '" max="6000" step="1" inputmode="numeric" value="' + esc(d.workerCount) + '" /></label>' +
           '<label class="field">Workers will earn ($)<span class="hint">$0.10–$5.00 per worker' +
-            (edit && edit.pending > 0 ? " — pending submissions ki wajah se abhi locked" : "") + '</span>' +
+            (edit && edit.pending > 0 ? " — pending/needs-revise submissions ki wajah se abhi locked" : "") + '</span>' +
             '<input type="number" data-draft="reward" min="0.10" max="5" step="0.01" inputmode="decimal" value="' + esc(d.reward) + '"' +
             (edit && edit.pending > 0 ? " disabled" : "") + ' /></label>' +
           '<label class="field">Max Pos/Freelancer<span class="hint">1–50</span>' +
@@ -2548,7 +2656,7 @@
         if (!taskSnap.exists) throw new Error("Job nahi mili.");
         const before = taskSnap.data();
         if (before.postedBy !== S.user.uid) throw new Error("Ye job tumhari nahi hai.");
-        const pending = docsOf(subSnap).filter((s) => normStatus(s) === "pending").length;
+        const pending = docsOf(subSnap).filter((s) => isOutstandingStatus(s.status)).length;
         const approved = Math.max(0, Math.floor(Number(before.approvedCount)) || 0);
         const oldWorkers = workerCount(before);
         if (!isLiveTask(before) || (oldWorkers > 0 && approved >= oldWorkers))
@@ -2753,7 +2861,7 @@
     return '<section class="list">' +
       (kind === "poster"
         ? '<button class="btn secondary block" data-action="open-poster-review">Submissions for your tasks (' +
-          S.posterSubmissions.filter((s) => normStatus(s) === "pending").length + " pending)</button>"
+          S.posterSubmissions.filter((s) => isOutstandingStatus(s.status)).length + " pending/revise)</button>"
         : "") +
       chipsHtml("job-status", [
         ["all", "All Jobs", gc.all], ["running", "Running", gc.running],
@@ -2795,7 +2903,7 @@
     S.busy = true; render();
     try {
       const pendSnap = await db.collection("task_submissions").where("taskId", "==", taskId).get();
-      const pending = docsOf(pendSnap).filter((s) => normStatus(s) === "pending");
+      const pending = docsOf(pendSnap).filter((s) => isOutstandingStatus(s.status));
       let refund = 0;
       await db.runTransaction(async (tx) => {
         const taskRef = db.collection("tasks").doc(taskId);
@@ -2821,7 +2929,7 @@
           batch.update(db.collection("task_submissions").doc(s.id), { status: "rejected", updatedAt: TS() });
           batch.set(db.collection("notifications").doc(), {
             uid: s.uid, title: "Task closed",
-            message: '"' + (task.title || "Task") + '" band ho gaya hai, is liye tumhari pending submission reject ho gayi.',
+            message: '"' + (task.title || "Task") + '" band ho gaya hai, is liye tumhari submission reject ho gayi.',
             read: false, createdAt: TS(),
           });
         });
@@ -2859,24 +2967,24 @@
     const shown = filterByStatus(list, S.posterReviewFilter);
     const cards = shown.map((s) =>
       '<article class="card"><div class="row spread"><strong>' + esc(submissionTaskTitle(s)) + "</strong>" +
-      statusPill(s.status) + "</div>" +
+      submissionPill(s.status) + "</div>" +
       '<div class="small">' + esc(personLabel(s.uid, s)) + "</div>" +
       '<div class="small muted">' + esc(fmtDate(s.createdAt)) +
-      (s.reward != null ? " · " + money(s.reward) : "") + "</div>" + proofMediaHtml(s) +
-      (normStatus(s) === "pending"
-        ? '<div class="row" style="margin-top:12px">' +
-          '<button class="btn ghost" data-action="poster-decide" data-id="' + esc(s.id) + '" data-decision="reject" style="flex:1" ' + (S.busy ? "disabled" : "") + ">Reject</button>" +
-          '<button class="btn success-btn" data-action="poster-decide" data-id="' + esc(s.id) + '" data-decision="approve" style="flex:1" ' + (S.busy ? "disabled" : "") + ">Approve</button></div>"
-        : "") + "</article>").join("");
-    return '<section class="list">' + reviewChipsHtml("poster-review", list, S.posterReviewFilter) +
+      (s.reward != null ? " · " + money(s.reward) : "") + "</div>" +
+      reviseReasonHtml(s) + proofMediaHtml(s) +
+      submissionReviewButtonsHtml("poster", "", s) + "</article>").join("");
+    return '<section class="list">' + reviewChipsHtml("poster-review", list, S.posterReviewFilter, true) +
       (cards || '<div class="card empty">Is filter mein koi submission nahi.</div>') + "</section>";
   }
-  async function posterDecide(id, decision) {
+  async function posterDecide(id, decision, reason) {
     if (S.busy) return;
     S.busy = true; render();
     try {
-      const r = await apiPost("/api/poster-settle", { submissionId: id, decision });
-      toast(decision === "approve"
+      const r = await apiPost("/api/poster-settle", { submissionId: id, decision, reason: reason || "" });
+      if (decision === "revise") S.sheet = null;
+      toast(decision === "revise"
+        ? "Needs Revise bhej diya — worker ko wajah ke saath notification gayi."
+        : decision === "approve"
         ? "Approved — worker ko " + money(r.workerReward) + " mila" +
           (Number(r.commission) > 0 ? ", commission " + money(r.commission) : "") +
           (r.taskClosed ? ". Task complete/close ho gaya." : ".")
@@ -2952,19 +3060,23 @@
       meta = personLabel(item.uid, item) + " · " + (item.method || "") +
         (item.account ? " · " + item.account : "") + " · " + fmtDate(item.createdAt);
     }
-    return '<article class="card"><div class="row spread"><strong>' + esc(head) + "</strong>" +
-      statusPill(item.status) + '</div><div class="small muted">' + esc(meta) + "</div>" +
-      proofMediaHtml(item) +
-      (normStatus(item) === "pending"
+    const buttons = kind === "submission"
+      ? submissionReviewButtonsHtml("staff", kind, item)
+      : normStatus(item) === "pending"
         ? '<div class="row" style="margin-top:12px">' +
           '<button class="btn ghost" data-action="staff-decide" data-kind="' + kind + '" data-id="' + esc(item.id) + '" data-decision="reject" style="flex:1" ' + (S.busy ? "disabled" : "") + ">Reject</button>" +
           '<button class="btn success-btn" data-action="staff-decide" data-kind="' + kind + '" data-id="' + esc(item.id) + '" data-decision="approve" style="flex:1" ' + (S.busy ? "disabled" : "") + ">Approve</button></div>"
-        : "") + "</article>";
+        : "";
+    return '<article class="card"><div class="row spread"><strong>' + esc(head) + "</strong>" +
+      (kind === "submission" ? submissionPill(item.status) : statusPill(item.status)) +
+      '</div><div class="small muted">' + esc(meta) + "</div>" +
+      (kind === "submission" ? reviseReasonHtml(item) : "") +
+      proofMediaHtml(item) + buttons + "</article>";
   }
   function staffQueueHtml(title, kind, list, filter) {
     const shown = filterByStatus(list, filter);
     return '<section><h2 style="margin:0 0 10px">' + esc(title) + "</h2>" +
-      reviewChipsHtml("staff-" + kind, list, filter) +
+      reviewChipsHtml("staff-" + kind, list, filter, kind === "submission") +
       '<div class="list" style="margin-top:10px">' +
       (shown.length ? shown.map((x) => staffCardHtml(kind, x)).join("")
         : '<div class="card empty">Is filter mein kuch nahi.</div>') + "</div></section>";
@@ -2974,12 +3086,15 @@
       staffQueueHtml("Deposits", "deposit", S.staff.deposits, S.staffDepFilter) +
       staffQueueHtml("Withdrawals", "withdrawal", S.staff.withdraws, S.staffWdFilter);
   }
-  async function staffDecide(kind, id, decision) {
+  async function staffDecide(kind, id, decision, reason) {
     if (S.busy) return;
     S.busy = true; render();
     try {
-      await apiPost("/api/staff-review", { kind, id, decision });
-      toast((decision === "approve" ? "Approved" : "Rejected") + " — " + kind + ".");
+      await apiPost("/api/staff-review", { kind, id, decision, reason: reason || "" });
+      if (decision === "revise") S.sheet = null;
+      toast(decision === "revise"
+        ? "Needs Revise bhej diya — worker ko wajah ke saath notification gayi."
+        : (decision === "approve" ? "Approved" : "Rejected") + " — " + kind + ".");
       await loadAll();
     } catch (err) {
       apiErrorToast(err, "Review nahi ho saka.");
@@ -2992,12 +3107,13 @@
     const shown = filterByStatus(list, S.allSubsFilter);
     const cards = shown.map((s) =>
       '<article class="card"><div class="row spread"><strong>' + esc(submissionTaskTitle(s)) + "</strong>" +
-      statusPill(s.status) + "</div>" +
+      submissionPill(s.status) + "</div>" +
       '<div class="small">' + esc(personLabel(s.uid, s)) + "</div>" +
       '<div class="small muted">' + esc(fmtDate(s.createdAt)) +
-      (s.reward != null ? " · " + money(s.reward) : "") + "</div>" + proofMediaHtml(s) + "</article>").join("");
+      (s.reward != null ? " · " + money(s.reward) : "") + "</div>" +
+      reviseReasonHtml(s) + proofMediaHtml(s) + "</article>").join("");
     return '<section class="list"><h2 style="margin:0">All submissions / Proofs</h2>' +
-      reviewChipsHtml("all-subs", list, S.allSubsFilter) +
+      reviewChipsHtml("all-subs", list, S.allSubsFilter, true) +
       (cards || '<div class="card empty">Koi submission nahi.</div>') + "</section>";
   }
 
@@ -3286,6 +3402,7 @@
     else if (S.sheet.type === "withdraw-success") inner = withdrawSuccessSheetHtml();
     else if (S.sheet.type === "upgrade-first") inner = upgradeFirstSheetHtml();
     else if (S.sheet.type === "edit-job") inner = editJobSheetHtml();
+    else if (S.sheet.type === "revise-reason") inner = reviseReasonSheetHtml();
     else if (S.sheet.type === "confirm") inner = confirmSheetHtml();
     else if (S.sheet.type === "store-buy") inner = buySheetHtml();
     else if (S.sheet.type === "store-claim") inner = claimSheetHtml();
@@ -3371,6 +3488,12 @@
     if (action === "open-task") {
       const task = S.tasks.find((t) => t.id === el.dataset.id);
       if (!task) return;
+      const reviseSub = mySubsForTask(task.id).find(
+        (s) => String(s.status).toLowerCase() === "revise");
+      if (reviseSub) {
+        S.sheet = { type: "proof", taskId: task.id, submissionId: reviseSub.id };
+        return render();
+      }
       const maxPos = Number(task.maxPos) || 1;
       if (positionsTaken(task.id) >= maxPos) {
         toast("Is task par tumhari positions puri ho chuki hain (" + maxPos + ").");
@@ -3378,6 +3501,26 @@
       }
       S.sheet = { type: "proof", taskId: el.dataset.id };
       return render();
+    }
+    if (action === "open-revise") {
+      const task = S.tasks.find((t) => t.id === el.dataset.task);
+      if (!task) return toast("Task nahi mili — refresh karke dekho.");
+      S.sheet = { type: "proof", taskId: task.id, submissionId: el.dataset.id };
+      return render();
+    }
+    if (action === "open-revise-reason") {
+      S.sheet = {
+        type: "revise-reason", source: el.dataset.source,
+        kind: el.dataset.kind || "", id: el.dataset.id,
+      };
+      return render();
+    }
+    if (action === "send-revise") {
+      const reason = ((document.getElementById("revise-reason") || {}).value || "").trim();
+      if (!reason) return toast("Revise ki wajah likho — worker ko pata chale kya theek karna hai.");
+      if (!S.sheet || S.sheet.type !== "revise-reason") return;
+      if (S.sheet.source === "poster") return posterDecide(S.sheet.id, "revise", reason);
+      return staffDecide(S.sheet.kind || "submission", S.sheet.id, "revise", reason);
     }
     if (action === "open-sheet") {
       if (el.dataset.sheet === "withdraw")
@@ -3532,7 +3675,7 @@
         title: isDelete ? "Delete job?" : "Close job early?",
         message: '"' + (task.title || "Task") + '" ' +
           (isDelete ? "delete ho jayegi." : "band ho jayegi.") +
-          " Pending submissions reject ho jayengi aur workers ko notification jayegi." +
+          " Pending/Needs Revise submissions reject ho jayengi aur workers ko notification jayegi." +
           (refund > 0 ? " Bacha hua escrow " + money(refund) + " tumhein refund ho jayega" +
             (Number(task.platformFee) > 0 || task.platformFee == null
               ? " (platform fee wapas nahi)." : ".") : ""),
