@@ -2348,7 +2348,7 @@
     const d = blankDraft(mode, kind);
     if (!src) return d;
     d.title = src.title || "";
-    d.description = src.description || "";
+    d.description = ""; // Detail field removed — stored detail ignored
     d.category = taskCategory(src);
     const steps = taskSteps(src).map((s) => String(s));
     d.taskSteps = steps.length ? steps.slice(0, 10) : [""];
@@ -2537,9 +2537,8 @@
         (i > 0 ? '<button type="button" class="btn ghost small-btn" data-action="remove-proof" data-index="' + i + '">✕</button>' : "") +
         "</div>").join("");
       return '<section class="card sg-post">' +
-        '<section class="sg-section">' + sgHead("Job title and detail") +
+        '<section class="sg-section">' + sgHead("Job title") +
           '<label class="field">Title<input type="text" data-draft="title" value="' + esc(d.title) + '" placeholder="Task title" /></label>' +
-          '<label class="field">Detail<textarea data-draft="description" placeholder="Task detail">' + esc(d.description) + "</textarea></label>" +
         "</section>" +
         '<section class="sg-section">' + sgHead("Category") +
           '<label class="field">Category<select data-draft="category">' +
@@ -2592,9 +2591,8 @@
       (i > 0 ? '<button type="button" class="btn ghost small-btn" data-action="remove-proof" data-index="' + i + '">✕</button>' : "") +
       "</div>").join("");
     return '<section class="card sg-post">' +
-      '<section class="sg-section">' + sgHead("Job title and detail") +
+      '<section class="sg-section">' + sgHead("Job title") +
         '<label class="field">Title<input type="text" data-draft="title" value="' + esc(d.title) + '" placeholder="Task title" /></label>' +
-        '<label class="field">Detail<textarea data-draft="description" placeholder="Task detail">' + esc(d.description) + "</textarea></label>" +
       "</section>" +
       '<section class="sg-section">' + sgHead("Category") +
         '<label class="field">Category<select data-draft="category">' +
@@ -2657,7 +2655,7 @@
     }));
     if (!proofs.length) throw new Error("Kam az kam ek required proof rakho.");
     return {
-      title, description: String(d.description || "").trim(),
+      title, description: "", // Detail field removed; keep field empty for backward compat
       category: normalizeCategory(d.category),
       taskSteps: steps, proofs, workerCount: workers, reward, maxPos,
       autoApproveDays: autoDays,
@@ -2697,7 +2695,7 @@
         const hasEscrow = typeof before.escrowHeld === "number" &&
           typeof before.commissionHold === "number";
         if (moneyChanged && !hasEscrow)
-          throw new Error("Is purani task ka escrow record nahi hai — reward/workers edit nahi ho sakta, title/detail edit kar sakte ho.");
+          throw new Error("Is purani task ka escrow record nahi hai — reward/workers edit nahi ho sakta, title edit kar sakte ho.");
         const expectEscrowCents = Math.round((Number(before.escrowHeld) || 0) * 100);
         const expectCommissionCents = Math.round((Number(before.commissionHold) || 0) * 100);
         let deltaCents = 0;
@@ -2732,7 +2730,7 @@
               mainBalance: (balanceCents - deltaCents) / 100, updatedAt: TS(),
             });
           }
-          const taskUpdate = { ...f, updatedAt: TS() };
+          const taskUpdate = { ...f, description: t.description || "", updatedAt: TS() };
           if (moneyChanged) {
             taskUpdate.escrowHeld = calc.neededEscrowCents / 100;
             taskUpdate.commissionHold = calc.neededCommissionCents / 100;
@@ -2909,7 +2907,7 @@
 
   async function saveTemplateFromJob(task, kind) {
     const f = {
-      title: task.title || "", description: task.description || "",
+      title: task.title || "", description: "",
       category: taskCategory(task), taskSteps: taskSteps(task),
       proofs: proofRequirements(task).map((p) => ({ label: p.label, type: p.type, required: true })),
       workerCount: Math.min(kind === "admin" ? 5000 : 6000,
@@ -2978,9 +2976,8 @@
   function editJobSheetHtml() {
     const task = taskById(S.sheet.id) || {};
     return "<h2>Edit job</h2>" +
-      '<p class="muted small">Sirf title aur detail change hogi — time, reward aur escrow waisa hi rahega.</p>' +
+      '<p class="muted small">Sirf title change hoga — time, reward aur escrow waisa hi rahega.</p>' +
       '<label class="field">Title<input type="text" id="edit-job-title" value="' + esc(task.title || "") + '" /></label>' +
-      '<label class="field">Detail<textarea id="edit-job-desc">' + esc(task.description || "") + "</textarea></label>" +
       '<div class="row" style="margin-top:16px"><button class="btn ghost" data-action="close-sheet" style="flex:1">CANCEL</button>' +
       '<button class="btn" data-action="save-edit-job" data-id="' + esc(S.sheet.id) + '" style="flex:1" ' +
       (S.busy ? "disabled" : "") + ">SAVE</button></div>";
@@ -3768,12 +3765,11 @@
     }
     if (action === "save-edit-job") {
       const title = ((document.getElementById("edit-job-title") || {}).value || "").trim();
-      const description = ((document.getElementById("edit-job-desc") || {}).value || "").trim();
       if (!title) return toast("Title likho.");
       if (S.busy) return;
       S.busy = true; render();
       try {
-        await db.collection("tasks").doc(el.dataset.id).update({ title, description, updatedAt: TS() });
+        await db.collection("tasks").doc(el.dataset.id).update({ title, updatedAt: TS() });
         S.sheet = null; toast("Job update ho gayi.");
         await loadAll();
       } catch (err) { toast((err && err.message) || "Job update nahi ho saki."); }

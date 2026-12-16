@@ -1170,7 +1170,7 @@ function adminTemplateFields(tpl) {
   if (!proofs.length) proofs.push({ label: "Proof 1", type: "screenshot", required: true });
   return {
     title,
-    description: typeof tpl.description === "string" ? tpl.description.trim().slice(0, 5000) : "",
+    description: "", // Detail field removed — stored template detail ignored
     category: templateCategory(tpl.category),
     taskSteps: steps,
     proofs,
