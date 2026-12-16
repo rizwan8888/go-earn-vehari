@@ -1145,14 +1145,14 @@ function templateCategory(value) {
 }
 
 // Sanitize + validate an admin template into task fields (admin rules:
-// reward $0–$55, workers 1–5000, Max Pos 1, auto-approve 1–7 days).
+// reward $0–$55, workers 1–10000, Max Pos 1, auto-approve 1–7 days).
 // Throws ApiError when the template cannot be posted as-is.
 function adminTemplateFields(tpl) {
   const title = typeof tpl.title === "string" ? tpl.title.trim().slice(0, 200) : "";
   if (!title) throw new ApiError(400, "Template ka title khaali hai — admin se theek karwao.");
   const workers = Math.floor(num(tpl.workerCount, 0));
-  if (!(workers >= 1 && workers <= 5000)) {
-    throw new ApiError(400, "Template ke workers 1–5000 mein nahi hain — admin se theek karwao.");
+  if (!(workers >= 1 && workers <= 10000)) {
+    throw new ApiError(400, "Template ke workers 1–10000 mein nahi hain — admin se theek karwao.");
   }
   const reward = round2(num(tpl.reward, NaN));
   if (!(reward >= 0 && reward <= 55)) {

@@ -30,8 +30,8 @@ Shuru: 2026-12-09, Rizwan ke kehne par ("Standalone version banao").
 - Currency dollars. Minimum withdrawal $1, upgrade fee $1, referral bonus $1 (referred user upgrade kare to referrer ko, ek baar), platform fee $1.
 - Non-upgraded user tasks kar sakta hai, withdrawal par "Upgrade first" popup; admin exempt.
 - Referral commission: referred user ki task earning ka 10%.
-- Poster task: 1–6000 workers, poster-chosen reward $0.10–$5.00/worker (default $0.10), Max Pos 1–50 (default 1), auto-approve 1–7 din. Posting par full hold: count×reward + platform fee + count×10% max commission (cents math). **Har poster ke pehle 10 tasks par platform fee $0** (counter `users.posterTasksPosted`, posting transaction mein barhta hai — delete karne se quota reset nahi hota; counter na ho to maujooda tasks gin kar seed hota hai), 11th se $1 fee (25 workers × $0.10 fee ke saath = $3.75, baghair fee = $2.75; 25 × $1 baghair fee = $27.50; 10 × $5 fee ke saath = $56.00). Task doc par asal `platformFee` (0 ya 1) save hota hai. Approval par commission held pool se; referrer na ho to woh hissa poster ko wapas. Reject par reward+commission held rehta hai, slot free. Close/delete par unspent refund, charged fee wapas nahi.
-- Admin task: reward $0–$55 admin choose kare, workers 1–5000 (default 1), Max Pos 1, koi hold/fee nahi, approval par reward credit, chosen workers approve honay par task close.
+- Poster task: 1–10000 workers, poster-chosen reward $0.10–$5.00/worker (default $0.10), Max Pos 1–50 (default 1), auto-approve 1–7 din. Posting par full hold: count×reward + platform fee + count×10% max commission (cents math). **Har poster ke pehle 10 tasks par platform fee $0** (counter `users.posterTasksPosted`, posting transaction mein barhta hai — delete karne se quota reset nahi hota; counter na ho to maujooda tasks gin kar seed hota hai), 11th se $1 fee (25 workers × $0.10 fee ke saath = $3.75, baghair fee = $2.75; 25 × $1 baghair fee = $27.50; 10 × $5 fee ke saath = $56.00). Task doc par asal `platformFee` (0 ya 1) save hota hai. Approval par commission held pool se; referrer na ho to woh hissa poster ko wapas. Reject par reward+commission held rehta hai, slot free. Close/delete par unspent refund, charged fee wapas nahi.
+- Admin task: reward $0–$55 admin choose kare, workers 1–10000 (default 1), Max Pos 1, koi hold/fee nahi, approval par reward credit, chosen workers approve honay par task close.
 - Manual withdrawal: admin approval ke baad 7 business days, koi timer auto-pay nahi.
 - Upgrade sirf ek baar: charge se pehle live record check, already upgraded par fee nahi katni (double-charge bug 2026-12-08 fix hua tha, yahan bhi wahi guard).
 
@@ -140,13 +140,13 @@ Google sign-in.
 Banaya gaya:
 - **Poster:** Tasks tab se "+ Post a Task" (SproutGigs-style form: Title,
   Detail, Category App Sign Up/Other, steps section Step 1 + Add Step 10
-  tak, required proofs Screenshot/Text, Job Settings workers 25–5000,
+  tak, required proofs Screenshot/Text, Job Settings workers 1–10000,
   reward $0.10–$5.00 editable, Max Pos 1–50 default 1, auto-approve 1–7 din,
   live hold total workers×reward + fee + workers×10% commission — 25 workers × $0.10 fee ke saath =
   $3.75 — balance kam ho to posting refuse, kuch write nahi hota),
   "Also save this job as a template" tick. My Jobs (status chips All
   Jobs/Running/Finished/Closed early-Hidden + category chips + search +
-  sort, sab combined; menu: Edit (running task full edit — workers 1–6000, reward $0.10–$5, escrow delta ek transaction mein debit/refund, pending submissions hon to reward locked, workers approved+pending se kam nahi; band/finished aur admin task sirf title), Close early,
+  sort, sab combined; menu: Edit (running task full edit — workers 1–10000, reward $0.10–$5, escrow delta ek transaction mein debit/refund, pending submissions hon to reward locked, workers approved+pending se kam nahi; band/finished aur admin task sirf title), Close early,
   Repost pre-filled naye escrow/fee ke saath, Delete, Save as Template;
   close/delete par unspent reward + leftover commission refund, fee nahi,
   pending submissions reject + worker ko notification). Poster review
@@ -156,7 +156,7 @@ Banaya gaya:
 - **Admin:** Admin tab sections — Review queues (admin-task submissions,
   deposits, withdrawals; chips counts, Pending se shuru, approve/reject
   server staff-review se), Post a Task (admin rules: reward $0–$55,
-  workers 1–5000, Max Pos 1, koi hold/fee nahi), My Jobs (admin tasks,
+  workers 1–10000, Max Pos 1, koi hold/fee nahi), My Jobs (admin tasks,
   wohi filters), Templates, All submissions/Proofs gallery (status
   filter), Users (All/Upgraded/Not upgraded chips + naam/email search,
   email pura, balance adjust note ke saath, Make/Remove employee — apna

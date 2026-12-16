@@ -2356,7 +2356,7 @@
     d.proofs = proofs.length
       ? proofs.map((p) => ({ label: p.label, type: p.type, required: p.required !== false }))
       : [{ label: "Proof 1", type: "screenshot" }];
-    d.workerCount = Math.min(kind === "admin" ? 5000 : 6000,
+    d.workerCount = Math.min(10000,
       Math.max(1, workerCount(src) || d.workerCount));
     d.reward = kind === "admin" ? (Number(src.reward) || 0) : clampPosterReward(src.reward);
     d.maxPos = kind === "admin" ? 1 : (Number(src.maxPos) || 1);
@@ -2436,8 +2436,8 @@
     };
   }
   function editValidate(o) {
-    if (!Number.isInteger(o.newWorkers) || o.newWorkers < 1 || o.newWorkers > 6000)
-      return "Workers needed 1–6000 ke darmiyan rakho.";
+    if (!Number.isInteger(o.newWorkers) || o.newWorkers < 1 || o.newWorkers > 10000)
+      return "Workers needed 1–10000 ke darmiyan rakho.";
     if (o.newRewardCents < POSTER_REWARD_MIN_CENTS || o.newRewardCents > POSTER_REWARD_MAX_CENTS)
       return "Workers will earn $0.10–$5.00 ke darmiyan rakho.";
     if (o.newWorkers < o.approved + o.pending)
@@ -2552,10 +2552,10 @@
           '<button type="button" class="btn secondary small-btn sg-add" data-action="add-proof">+ Add Proof</button>' +
         "</section>" +
         '<section class="sg-section">' + sgHead("Job Settings") +
-          '<label class="field">Workers needed<span class="hint">1–6000' +
+          '<label class="field">Workers needed<span class="hint">1–10000' +
             (edit ? ", kam az kam " + (edit.approved + edit.pending) + " (approved+pending)" : "") + '</span>' +
             '<input type="number" data-draft="workerCount" min="' + (edit ? Math.max(1, edit.approved + edit.pending) : 1) +
-            '" max="6000" step="1" inputmode="numeric" value="' + esc(d.workerCount) + '" /></label>' +
+            '" max="10000" step="1" inputmode="numeric" value="' + esc(d.workerCount) + '" /></label>' +
           '<label class="field">Workers will earn ($)<span class="hint">$0.10–$5.00 per worker' +
             (edit && edit.pending > 0 ? " — pending/needs-revise submissions ki wajah se abhi locked" : "") + '</span>' +
             '<input type="number" data-draft="reward" min="0.10" max="5" step="0.01" inputmode="decimal" value="' + esc(d.reward) + '"' +
@@ -2606,8 +2606,8 @@
         '<button type="button" class="btn secondary small-btn sg-add" data-action="add-proof">+ Add Proof</button>' +
       "</section>" +
       '<section class="sg-section">' + sgHead("Job Settings") +
-        '<label class="field">Workers needed<span class="hint">1–5000</span>' +
-          '<input type="number" data-draft="workerCount" min="1" max="5000" step="1" inputmode="numeric" value="' + esc(d.workerCount) + '" /></label>' +
+        '<label class="field">Workers needed<span class="hint">1–10000</span>' +
+          '<input type="number" data-draft="workerCount" min="1" max="10000" step="1" inputmode="numeric" value="' + esc(d.workerCount) + '" /></label>' +
         '<label class="field">Workers will earn ($)<span class="hint">$0–$55</span>' +
           '<input type="number" data-draft="reward" min="0" max="55" step="0.01" inputmode="decimal" placeholder="10" value="' + esc(d.reward) + '" /></label>' +
         '<label class="field">Max Pos/Freelancer<input type="number" value="1" readonly /></label>' +
@@ -2631,7 +2631,7 @@
     const title = String(d.title || "").trim();
     if (!title) throw new Error("Title likho.");
     const workers = Number(d.workerCount);
-    const maxW = admin ? 5000 : 6000;
+    const maxW = 10000;
     if (!Number.isInteger(workers) || workers < 1 || workers > maxW)
       throw new Error("Workers needed 1–" + maxW + " ke darmiyan rakho.");
     const maxPos = admin ? 1 : Number(d.maxPos);
@@ -2910,7 +2910,7 @@
       title: task.title || "", description: "",
       category: taskCategory(task), taskSteps: taskSteps(task),
       proofs: proofRequirements(task).map((p) => ({ label: p.label, type: p.type, required: true })),
-      workerCount: Math.min(kind === "admin" ? 5000 : 6000,
+      workerCount: Math.min(10000,
         Math.max(1, workerCount(task) || (kind === "admin" ? 1 : 25))),
       reward: kind === "admin" ? (Number(task.reward) || 0) : clampPosterReward(task.reward),
       maxPos: kind === "admin" ? 1 : (Number(task.maxPos) || 1),
