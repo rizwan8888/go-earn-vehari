@@ -304,7 +304,7 @@
         autoApproveHours: typeof s.autoApproveHours === "number" ? s.autoApproveHours : 24,
         autoLogoutMinutes: typeof s.autoLogoutMinutes === "number" ? s.autoLogoutMinutes : 0,
         pkrRate: typeof s.pkrRate === "number" ? s.pkrRate : 0,
-        usdtNetwork: s.usdtNetwork === "trc20" ? "trc20" : "bep20",
+        usdtNetwork: "bep20", // sirf BEP20 — TRC20 band hai
         usdtReceivingAddress: typeof s.usdtReceivingAddress === "string" ? s.usdtReceivingAddress : "",
         usdtHotWalletAddress: typeof s.usdtHotWalletAddress === "string" ? s.usdtHotWalletAddress : "",
         usdtAutoWithdrawMin: typeof s.usdtAutoWithdrawMin === "number" ? s.usdtAutoWithdrawMin : 1,
@@ -1470,12 +1470,13 @@
         '<div class="balance-amount">' + money(p.mainBalance) + "</div>" +
         '<div class="small">Minimum withdrawal ' + money(S.settings.minWithdrawal) + "</div></section>" +
       '<section class="row">' +
-        '<button class="btn" data-action="open-sheet" data-sheet="deposit" style="flex:1">Manual Deposit</button>' +
+        '<button class="btn" data-action="open-sheet" data-sheet="deposit" style="flex:1">Easypaisa Deposit</button>' +
         '<button class="btn secondary" data-action="open-sheet" data-sheet="withdraw" style="flex:1">Withdraw</button>' +
       "</section>" +
       earningsBreakdownHtml() +
       storeEntryCardHtml() +
-      autoDepositHtml() +
+      // Deposit methods: sirf USDT (BEP20) card + Easypaisa manual sheet.
+      // Auto gateway UI band hai (code dormant, purani pending history se check ho sakti hai).
       usdtDepositHtml() +
       '<section><h2 style="margin:0 0 10px">Deposit &amp; Withdraw History</h2>' +
         '<div class="list">' + historyHtml() + "</div></section>"
@@ -1631,11 +1632,11 @@
     const address = (S.settings && S.settings.usdtReceivingAddress || "").trim();
     const network = usdtNetworkLabel();
     if (!address) {
-      return '<section class="card"><h2>USDT (wallet) deposit</h2>' +
-        '<p class="muted small">The admin has not set a USDT address yet — this deposit is not available yet. Use manual deposit.</p></section>';
+      return '<section class="card"><h2>USDT (BEP20) deposit</h2>' +
+        '<p class="muted small">The admin has not set a USDT (BEP20) address yet — this deposit is not available yet. Use Easypaisa deposit.</p></section>';
     }
     const bySender = S.usdtDepDraft.mode !== "txid";
-    return '<section class="card"><h2>USDT (wallet) deposit</h2>' +
+    return '<section class="card"><h2>USDT (BEP20) deposit</h2>' +
       '<p class="muted small">Send USDT on the <strong>' + network + '</strong> network to the address below, then enter the amount and your sending wallet address to verify — no txid is needed, the app will find the payment itself and credit you.</p>' +
       '<div class="small muted">Network: <strong>' + network + "</strong></div>" +
       '<div class="code-box mono">' + esc(address) + "</div>" +
@@ -1648,7 +1649,7 @@
         ? '<label class="field">Amount ($)<input type="number" id="usdt-amount" min="0" step="0.01" inputmode="decimal" placeholder="1" value="' +
             esc(S.usdtDepDraft.amount) + '" /></label>' +
           '<label class="field">Sender wallet address<input type="text" id="usdt-sender" autocomplete="off" placeholder="' +
-            (network === "TRC20" ? "T…" : "0x…") + '" value="' +
+            "0x…" + '" value="' +
             esc(S.usdtDepDraft.sender) + '" /></label>'
         : '<label class="field">Transaction ID (txid)<input type="text" id="usdt-txid" autocomplete="off" placeholder="0x…" value="' +
             esc(S.usdtDepDraft.txid) + '" /></label>' +
@@ -1689,12 +1690,10 @@
   function depositSheetHtml() {
     const s = S.settings || {};
     const instructions = s.depositInstructions || s.manualDepositInstructions || "";
-    return "<h2>Manual deposit</h2>" +
-      '<p class="muted small">First send the payment, then submit your request here. Your balance will be credited when the admin approves.</p>' +
+    return "<h2>Easypaisa deposit</h2>" +
+      '<p class="muted small">First send the payment by Easypaisa, then submit your request here. Your balance will be credited when the admin approves.</p>' +
       (instructions ? '<div class="notice">' + esc(instructions) + "</div>" : "") +
-      '<label class="field">Method<select id="dep-method">' +
-        '<option value="Easypaisa">Easypaisa</option>' +
-        '<option value="Binance USDT">Binance USDT</option></select></label>' +
+      '<div class="small muted">Method: <strong>Easypaisa</strong></div>' +
       '<label class="field">Amount ($)<input type="number" id="dep-amount" min="0" step="0.01" inputmode="decimal" placeholder="1" /></label>' +
       '<label class="field">Reference / transaction ID<span class="hint">Enter the payment reference</span>' +
         '<input type="text" id="dep-reference" placeholder="Reference" /></label>' +
@@ -1706,7 +1705,7 @@
 
   async function submitDeposit() {
     if (S.busy) return;
-    const method = document.getElementById("dep-method").value;
+    const method = "Easypaisa"; // deposit sirf Easypaisa manual ya USDT (BEP20) card se
     const amount = Number(document.getElementById("dep-amount").value);
     const reference = document.getElementById("dep-reference").value.trim();
     const file = (document.getElementById("dep-file").files || [])[0];
@@ -1740,17 +1739,17 @@
     const min = isAuto ? usdtAutoWithdrawMin() : S.settings.minWithdrawal;
     return "<h2>Withdraw</h2>" +
       (isAuto
-        ? '<div class="notice">USDT auto withdraw is on — the amount will be sent to your wallet address right away, no admin approval needed. Minimum ' +
+        ? '<div class="notice">USDT (BEP20) auto withdraw is on — the amount will be sent to your wallet address right away, no admin approval needed. Minimum ' +
           money(min) + ".</div>"
         : '<p class="muted small">Minimum ' + money(min) +
           ". Payment is made within 7 business days after admin approval.</p>") +
       '<label class="field">Method<select id="wd-method">' +
         '<option value="Easypaisa"' + (d.method === "Easypaisa" ? " selected" : "") + ">Easypaisa</option>" +
-        '<option value="Binance USDT"' + (d.method === "Binance USDT" ? " selected" : "") + ">Binance USDT</option></select></label>" +
+        '<option value="Binance USDT"' + (d.method === "Binance USDT" ? " selected" : "") + ">USDT (BEP20)</option></select></label>" +
       '<label class="field">' + (isAuto ? "USDT wallet address" : "Account") +
         '<span class="hint">' + (isAuto
-          ? usdtNetworkLabel() + " network: enter your own USDT address — money sent to a wrong address cannot be recovered"
-          : "Easypaisa number or Binance USDT UID/address — enter it only here, not in chat") + "</span>" +
+          ? "BEP20 network: enter your own USDT (BEP20) address (Binance or wallet) — money sent to a wrong address or network cannot be recovered"
+          : (d.method === "Binance USDT" ? "Your USDT (BEP20) address (Binance or wallet) — enter it only here, not in chat" : "Your Easypaisa number — enter it only here, not in chat")) + "</span>" +
         '<input type="text" id="wd-account" placeholder="' + (isAuto ? "Wallet address" : "Account") +
         '" autocomplete="off" value="' + esc(d.account) + '" /></label>' +
       '<label class="field">Amount ($)<input type="number" id="wd-amount" min="0" step="0.01" inputmode="decimal" placeholder="1" value="' +
@@ -2024,8 +2023,7 @@
     return S.serverConfig;
   }
 
-  const usdtNetworkLabel = () =>
-    (S.settings && S.settings.usdtNetwork === "trc20") ? "TRC20" : "BEP20";
+  const usdtNetworkLabel = () => "BEP20"; // sirf BEP20 USDT
   const shortHash = (h) => {
     const v = String(h || "");
     return v.length > 18 ? v.slice(0, 10) + "…" + v.slice(-8) : v;
@@ -2035,7 +2033,7 @@
     const k = raw.toLowerCase();
     if (k === "binance-pay" || k === "binance pay") return "Binance Pay";
     if (k === "easypaisa") return "Easypaisa";
-    if (k === "usdt" || k === "usdt-wallet" || k === "usdt (wallet)") return "USDT (wallet)";
+    if (k === "usdt" || k === "usdt-wallet" || k === "usdt (wallet)" || k === "binance usdt") return "USDT (BEP20)";
     return raw;
   }
   async function copyText(text, okMsg) {
@@ -3382,7 +3380,7 @@
       '<label class="field">USDT network<select id="set-usdtNetwork">' +
         '<option value="bep20"' + (s.usdtNetwork !== "trc20" ? " selected" : "") + ">BEP20 (BNB Smart Chain)</option>" +
         '<option value="trc20"' + (s.usdtNetwork === "trc20" ? " selected" : "") + ">TRC20 (Tron)</option></select></label>" +
-      '<label class="field">USDT receiving address<span class="hint">Users is address par USDT bhejenge (deposit). Khaali = USDT deposit band.</span>' +
+      '<label class="field">USDT receiving address<span class="hint">Users is address par USDT (BEP20) bhejenge (deposit). Khaali = USDT deposit band. Note: ab sirf BEP20 chalta hai, TRC20 band hai.</span>' +
         '<input type="text" id="set-usdtReceivingAddress" autocomplete="off" value="' + str("usdtReceivingAddress") + '" /></label>' +
       '<label class="field">USDT hot wallet address<span class="hint">Sirf address yahan — private key kabhi yahan/chat mein nahi, woh sirf server ki .env mein dalti hai. Hot wallet mein sirf chhota float rakho.</span>' +
         '<input type="text" id="set-usdtHotWalletAddress" autocomplete="off" value="' + str("usdtHotWalletAddress") + '" /></label>' +

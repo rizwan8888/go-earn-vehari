@@ -2349,6 +2349,16 @@ app.post("/api/gateway/create-payment", async (req, res) => {
   const uid = await authenticate(req, res, admin);
   if (!uid) return;
 
+  // Deposit sirf USDT (BEP20) aur Easypaisa manual hai (2026-12-17):
+  // nayi gateway (Binance Pay / Easypaisa auto) payment band hai. Gateway
+  // code dormant hai; purani pending gateway payment verify-payment se
+  // ab bhi check/credit ho sakti hai taake paid paisa phanse na.
+  return res.status(400).json({
+    ok: false,
+    error: "Auto deposit is not available. Please deposit with USDT (BEP20) or Easypaisa.",
+    reason: "method-not-available",
+  });
+
   const body = req.body || {};
   const gateway = body.gateway;
   const amount = Number(body.amount);
@@ -2649,7 +2659,10 @@ const ERC20_ABI = [
 ];
 
 function usdtNetwork(settings) {
-  return settings && settings.usdtNetwork === "trc20" ? "trc20" : "bep20";
+  // Sirf BEP20 USDT (user faisla 2026-12-17): TRC20 band hai, settings mein
+  // trc20 para ho tab bhi deposit/withdraw BEP20 par hi verify/send hoga.
+  // TRC20 code dormant rehta hai.
+  return "bep20";
 }
 
 function isValidUsdtAddress(network, address) {

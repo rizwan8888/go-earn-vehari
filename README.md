@@ -55,7 +55,7 @@ Shuru: 2026-12-09, Rizwan ke kehne par ("Standalone version banao").
 - Server settlement endpoints: poster settle, upgrade bonus settle, staff review
 
 ### Phase 3 — Payments + polish
-- Auto deposit: Binance Pay, Easypaisa gateway (server verify + credit), USDT on-chain verify (BEP20 default/TRC20)
+- Deposit/Withdraw sirf do methods (2026-12-17): USDT (BEP20) on-chain verify (txid ya amount+sender) aur Easypaisa manual. Binance Pay / Easypaisa auto gateway aur TRC20 band hain (code dormant; purani pending gateway payment verify ho sakti hai, purani history/Admin review waisa hi)
 - USDT auto withdraw (hot wallet, env-only private key, chhota float warning)
 - FCM push notifications (service account + VAPID)
 - AdSense banner slots (IDs settings se)
