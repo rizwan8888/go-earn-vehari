@@ -420,7 +420,7 @@ async function posterSettleTx(tx, admin, db, { submissionId, decision, reason, a
   if (decision === "revise") {
     const reviseReason = cleanReviseReason(reason);
     if (!reviseReason) {
-      throw new ApiError(400, "Revise ki wajah likhna zaroori hai.", "reason-required");
+      throw new ApiError(400, "A reason for the revision is required.", "reason-required");
     }
     tx.update(submissionRef, {
       status: "revise",
@@ -432,9 +432,9 @@ async function posterSettleTx(tx, admin, db, { submissionId, decision, reason, a
     });
     txNotify(
       tx, db, admin, workerUid,
-      "Proof revise karo",
-      'Proof revise karo: ' + reviseReason + ' ("' + taskTitle +
-        '"). My submissions se dobara proof bhejo.'
+      "Please revise your proof",
+      'Please revise your proof: ' + reviseReason + ' ("' + taskTitle +
+        '"). Please send your proof again from My submissions.'
     , pushQueue);
     return {
       decision, submissionId,
@@ -599,7 +599,7 @@ app.post("/api/poster-settle", async (req, res) => {
       (decision === "revise" && !reason)) {
     return res.status(400).json({
       ok: false,
-      error: 'Expected { submissionId, decision: "approve" | "reject" | "revise", reason (revise par zaroori) }.',
+      error: 'Expected { submissionId, decision: "approve" | "reject" | "revise", reason (required for revise) }.',
     });
   }
 
@@ -659,14 +659,14 @@ app.post("/api/resubmit-proof", async (req, res) => {
       if (!submissionSnap.exists) throw new ApiError(404, "Submission not found.");
       const submission = submissionSnap.data();
       if (submission.uid !== uid) {
-        throw new ApiError(403, "Ye submission tumhari nahi hai.");
+        throw new ApiError(403, "This submission is not yours.");
       }
       const status = String(submission.status || "").toLowerCase();
       if (status === "pending" && submission.previousReviseReason) {
         return { resubmitted: false, alreadyResubmitted: true };
       }
       if (status !== "revise") {
-        throw new ApiError(409, "Ye submission revise par nahi hai.", "not-revise");
+        throw new ApiError(409, "This submission is not awaiting revision.", "not-revise");
       }
       if (!submission.taskId) throw new ApiError(404, "Task not found.");
       const taskRef = db.collection("tasks").doc(submission.taskId);
@@ -675,7 +675,7 @@ app.post("/api/resubmit-proof", async (req, res) => {
       const task = taskSnap.data();
       const taskStatus = String(task.status || "active").toLowerCase();
       if (["closed", "finished", "completed", "hidden", "deleted"].includes(taskStatus)) {
-        throw new ApiError(409, "Ye task band ho chuki hai — proof dobara nahi bhej sakte.", "task-closed");
+        throw new ApiError(409, "This task is closed — you cannot send proof again.", "task-closed");
       }
 
       const update = {
@@ -698,9 +698,9 @@ app.post("/api/resubmit-proof", async (req, res) => {
       if (notifyUid && notifyUid !== uid) {
         txNotify(
           tx, db, admin, notifyUid,
-          "Proof dobara aa gaya",
-          'Worker ne "' + (task.title || submission.taskTitle || "task") +
-            '" ka proof revise karke dobara bhej diya hai — review karo.',
+          "Proof sent again",
+          'The worker has revised and sent the proof again for "' + (task.title || submission.taskTitle || "task") +
+            '". Please review it.',
           pushQueue
         );
       }
@@ -881,9 +881,9 @@ async function staffReviewTx(tx, admin, db, { kind, id, decision, reason, actorU
       });
       txNotify(
         tx, db, admin, workerUid,
-        "Proof revise karo",
-        'Proof revise karo: ' + reviseReason + ' ("' + taskTitle +
-          '"). My submissions se dobara proof bhejo.'
+        "Please revise your proof",
+        'Please revise your proof: ' + reviseReason + ' ("' + taskTitle +
+          '"). Please send your proof again from My submissions.'
       , pushQueue);
       return;
     }
@@ -1665,7 +1665,7 @@ app.get("/api/poster-profile", async (req, res) => {
   try {
     const taskSnap = await db.collection("tasks").doc(taskId).get();
     if (!taskSnap.exists) {
-      return res.status(404).json({ ok: false, error: "Task nahi mila." });
+      return res.status(404).json({ ok: false, error: "Task not found." });
     }
     const task = taskSnap.data() || {};
     const posterUid = typeof task.postedBy === "string" ? task.postedBy : "";
@@ -1790,7 +1790,7 @@ app.post("/api/store/buy", async (req, res) => {
   const productId = cleanText(req.body && req.body.productId, 200);
   const clientRequestId = cleanText(req.body && req.body.clientRequestId, 80)
     .replace(/[^A-Za-z0-9_-]/g, "");
-  if (!productId) return res.status(400).json({ ok: false, error: "Product choose karo." });
+  if (!productId) return res.status(400).json({ ok: false, error: "Please choose a product." });
   const pushQueue = [];
   try {
     const result = await db.runTransaction(async (tx) => {
@@ -1805,19 +1805,19 @@ app.post("/api/store/buy", async (req, res) => {
       if (orderSnap.exists) {
         return { order: storeDocOut(orderSnap), duplicate: true };
       }
-      if (!productSnap.exists) throw new ApiError(404, "Product nahi mila.");
+      if (!productSnap.exists) throw new ApiError(404, "Product not found.");
       const product = productSnap.data();
-      if (product.active === false) throw new ApiError(409, "Ye product ab available nahi hai.", "inactive");
+      if (product.active === false) throw new ApiError(409, "This product is no longer available.", "inactive");
       const price = round2(num(product.price, 0));
-      if (!(price > 0)) throw new ApiError(409, "Product ki price theek nahi hai.");
+      if (!(price > 0)) throw new ApiError(409, "The product price is not valid.");
       const stock = product.stock === null || product.stock === undefined ? null : Number(product.stock);
-      if (stock !== null && !(stock > 0)) throw new ApiError(409, "Stock khatam ho gaya hai.", "out-of-stock");
-      if (!userSnap.exists) throw new ApiError(404, "Profile nahi mila.");
+      if (stock !== null && !(stock > 0)) throw new ApiError(409, "This product is out of stock.", "out-of-stock");
+      if (!userSnap.exists) throw new ApiError(404, "Profile not found.");
       const user = userSnap.data();
       const balance = round2(num(user.mainBalance, 0));
       if (balance < price) {
         throw new ApiError(400,
-          "Balance kam hai — price " + money(price) + " hai, balance " + money(balance) + " hai.",
+          "Your balance is too low — the price is " + money(price) + " and your balance is " + money(balance) + ".",
           "insufficient-balance");
       }
       const cashback = cashbackFor(price, product.cashbackPct);
@@ -1845,8 +1845,8 @@ app.post("/api/store/buy", async (req, res) => {
       }
       tx.set(orderRef, order);
       txNotify(tx, db, admin, uid, "Order placed",
-        '"' + order.productName + '" ka order mil gaya hai. Cashback ' + money(cashback) +
-        " admin approval ke baad balance mein milega.", pushQueue);
+        '"' + order.productName + '" order has been received. Cashback of ' + money(cashback) +
+        " will be added to your balance after admin approval.", pushQueue);
       return { order: { id: orderRef.id, ...order, createdAt: Date.now(), updatedAt: Date.now() } };
     });
     await flushPushQueue(admin, db, pushQueue);
@@ -1868,19 +1868,19 @@ app.post("/api/store/claim", async (req, res) => {
   const orderRefText = cleanText(req.body && req.body.orderRef, 500);
   const screenshotUrl = typeof (req.body && req.body.screenshotUrl) === "string"
     ? req.body.screenshotUrl : "";
-  if (!shopId) return res.status(400).json({ ok: false, error: "Shop choose karo." });
+  if (!shopId) return res.status(400).json({ ok: false, error: "Please choose a shop." });
   if (!(amount > 0) || amount > STORE_MAX_CLAIM_AMOUNT) {
     return res.status(400).json({
       ok: false,
-      error: "Order amount $0 se zyada aur " + money(STORE_MAX_CLAIM_AMOUNT) + " tak likho.",
+      error: "Please enter an order amount above $0 and up to " + money(STORE_MAX_CLAIM_AMOUNT) + ".",
     });
   }
   if (!orderRefText && !screenshotUrl) {
-    return res.status(400).json({ ok: false, error: "Order ID/text proof ya screenshot zaroor do." });
+    return res.status(400).json({ ok: false, error: "Please provide an order ID/text proof or a screenshot." });
   }
   if (screenshotUrl &&
       (!screenshotUrl.startsWith("data:image/") || screenshotUrl.length > 980000)) {
-    return res.status(400).json({ ok: false, error: "Screenshot theek nahi hai — chhoti image try karo." });
+    return res.status(400).json({ ok: false, error: "The screenshot is not valid — please try a smaller image." });
   }
   const pushQueue = [];
   try {
@@ -1888,9 +1888,9 @@ app.post("/api/store/claim", async (req, res) => {
       const shopRef = db.collection("store_shops").doc(shopId);
       const userRef = db.collection("users").doc(uid);
       const [shopSnap, userSnap] = await Promise.all([tx.get(shopRef), tx.get(userRef)]);
-      if (!shopSnap.exists) throw new ApiError(404, "Shop nahi mili.");
+      if (!shopSnap.exists) throw new ApiError(404, "Shop not found.");
       const shop = shopSnap.data();
-      if (shop.active === false) throw new ApiError(409, "Ye shop ab available nahi hai.", "inactive");
+      if (shop.active === false) throw new ApiError(409, "This shop is no longer available.", "inactive");
       const user = userSnap.exists ? userSnap.data() : {};
       const cashback = cashbackFor(amount, shop.cashbackPct);
       const claimRef = db.collection("cashback_claims").doc();
@@ -1912,8 +1912,8 @@ app.post("/api/store/claim", async (req, res) => {
       };
       tx.set(claimRef, claim);
       txNotify(tx, db, admin, uid, "Cashback claim submitted",
-        '"' + claim.shopName + '" ka cashback claim mil gaya hai (' + money(cashback) +
-        "). Admin approval ke baad balance mein milega.", pushQueue);
+        '"' + claim.shopName + '" cashback claim has been received (' + money(cashback) +
+        "). It will be added to your balance after admin approval.", pushQueue);
       return { claim: { id: claimRef.id, ...claim, createdAt: Date.now(), updatedAt: Date.now() } };
     });
     await flushPushQueue(admin, db, pushQueue);
@@ -2102,14 +2102,14 @@ app.post("/api/store/admin/review", async (req, res) => {
       const label = kind === "order" ? (item.productName || "Order") : (item.shopName || "Shop");
       if (approved) {
         txNotify(tx, db, admin, ownerUid, "Cashback approved",
-          '"' + label + '" ka cashback ' + money(cashback) + " balance mein add ho gaya hai.", pushQueue);
+          '"' + label + '" cashback of ' + money(cashback) + " has been added to your balance.", pushQueue);
       } else if (kind === "order") {
         txNotify(tx, db, admin, ownerUid, "Order rejected — refund",
-          '"' + label + '" ka order reject ho gaya hai, ' + money(delta) +
-          " balance mein wapas kar diye gaye hain.", pushQueue);
+          '"' + label + '" order has been rejected, and ' + money(delta) +
+          " has been returned to your balance.", pushQueue);
       } else {
         txNotify(tx, db, admin, ownerUid, "Cashback claim rejected",
-          '"' + label + '" ka cashback claim reject ho gaya hai.', pushQueue);
+          '"' + label + '" cashback claim has been rejected.', pushQueue);
       }
       return { status: approved ? "approved" : "rejected", cashback, refunded: !approved && kind === "order" ? delta : 0 };
     });
@@ -2903,7 +2903,7 @@ async function scanBep20SenderTransfers(senderAddress, receivingAddress, amount)
     if (Date.now() > deadline) {
       throw new ApiError(
         502,
-        "Payment search mein zyada waqt lag gaya. Kuch minutes baad dobara try karo, ya txid wala tareeqa use karo.",
+        "The payment search took too long. Please try again after a few minutes, or use the txid method.",
         "chain-timeout"
       );
     }
@@ -3202,7 +3202,7 @@ app.post("/api/usdt/verify-deposit-by-sender", async (req, res) => {
       ok: false,
       error:
         "Expected { amount: number > 0 (max " + USDT_DEPOSIT_MAX_AMOUNT +
-        ", 2 decimals tak), senderAddress }.",
+        ", up to 2 decimals), senderAddress }.",
     });
   }
 
@@ -3210,7 +3210,7 @@ app.post("/api/usdt/verify-deposit-by-sender", async (req, res) => {
   if (Date.now() - lastScanAt < 8000) {
     return res.status(429).json({
       ok: false,
-      error: "Thora ruk kar dobara try karo — payment search abhi chal rahi hai ya abhi hui hai.",
+      error: "Please wait a moment and try again — a payment search is running now or has just run.",
       reason: "rate-limited",
     });
   }
@@ -3226,8 +3226,8 @@ app.post("/api/usdt/verify-deposit-by-sender", async (req, res) => {
         ok: false,
         error:
           network === "bep20"
-            ? "Sender address theek nahi hai — BEP20 wallet address likho (0x se shuru, 42 characters)."
-            : "Sender address theek nahi hai — TRC20 wallet address likho (T se shuru).",
+            ? "The sender address is not valid — please enter a BEP20 wallet address (starting with 0x, 42 characters)."
+            : "The sender address is not valid — please enter a TRC20 wallet address (starting with T).",
         reason: "invalid-sender-address",
       });
     }
@@ -3238,7 +3238,7 @@ app.post("/api/usdt/verify-deposit-by-sender", async (req, res) => {
     if (senderIsAdmin) {
       return res.status(400).json({
         ok: false,
-        error: "Ye Admin ka apna deposit address hai — apne wallet ka address likho jis se USDT bheja tha.",
+        error: "This is the Admin's own deposit address — please enter the address of your wallet that you sent the USDT from.",
         reason: "invalid-sender-address",
       });
     }
@@ -3279,7 +3279,7 @@ app.post("/api/usdt/verify-deposit-by-sender", async (req, res) => {
 
     throw new ApiError(
       404,
-      "Payment nahi mili — amount aur sender address check karo. Agar abhi bheja hai to kuch minutes baad dobara try karo. Binance/exchange se bheja hai to txid wala tareeqa use karo. Koi amount credit nahi hua.",
+      "Payment not found — please check the amount and sender address. If you have just sent it, please try again after a few minutes. If you sent it from Binance/an exchange, please use the txid method. No amount was credited.",
       "payment-not-found"
     );
   } catch (err) {

@@ -535,3 +535,16 @@ se deta hai (VPS par default 3000).
   Service account na ho to box basic fields (Done/Time to rate/Category)
   dikha kar gracefully degrade ho jata hai. Money/submission logic
   change nahi hui.
+
+## App English, Admin panel Roman Urdu (2026-12-17)
+
+- User-facing app (Home, Tasks, submit page, Wallet, Team, Poster pages,
+  Store user view, auth, user toasts/errors, notifications to users) ab
+  English mein hai.
+- Admin panel (review queues, Admin Post, Templates, Users, Settings,
+  Proofs, Referral list, Admin Store, employee sections) jaan boojh kar
+  Roman Urdu mein hi rakha hai — user ki correction "Admin panel nahi".
+- Kuch shared poster/admin components (post-form validation, My Jobs,
+  Templates list) English dikhayenge kyunke wohi code poster pages par
+  bhi chalta hai; admin-only strings Roman Urdu hi hain.
+- Purana data (task titles/steps, purani notifications) change nahi hua.

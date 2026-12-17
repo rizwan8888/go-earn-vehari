@@ -169,7 +169,7 @@
       return '<div class="revise-box"><strong>Needs Revise:</strong> ' +
         esc(s.reviseReason) + "</div>";
     if (st === "pending" && s.previousReviseReason)
-      return '<div class="revise-box muted">Pehle revise manga tha: ' +
+      return '<div class="revise-box muted">Previous revise request: ' +
         esc(s.previousReviseReason) + "</div>";
     return "";
   };
@@ -399,7 +399,7 @@
     try {
       if (S.authMode === "forgot") {
         await auth.sendPasswordResetEmail(email);
-        S.notice = "Password reset email bhej diya hai — inbox check karo.";
+        S.notice = "Password reset email sent — check your inbox.";
         S.authMode = "login";
       } else if (S.authMode === "signup") {
         const name = (document.getElementById("auth-name") || {}).value?.trim() || "";
@@ -409,7 +409,7 @@
         await ensureProfile(cred.user, name, ref);
         if (ref) await recordReferral(ref);
         await loadAll();
-        toast("Account ban gaya — welcome!");
+        toast("Account created — welcome!");
       } else {
         const cred = await auth.signInWithEmailAndPassword(email, password);
         S.user = cred.user;
@@ -426,15 +426,15 @@
 
   function friendlyAuthError(err) {
     const code = (err && err.code) || "";
-    if (code.includes("email-already-in-use")) return "Ye email pehle se registered hai — login karo.";
+    if (code.includes("email-already-in-use")) return "This email is already registered — please log in.";
     if (code.includes("invalid-credential") || code.includes("wrong-password") || code.includes("user-not-found"))
-      return "Email ya password ghalat hai.";
-    if (code.includes("weak-password")) return "Password kam az kam 6 characters ka rakho.";
-    if (code.includes("invalid-email")) return "Email theek likho.";
-    if (code.includes("network")) return "Internet connection check karo.";
+      return "Email or password is incorrect.";
+    if (code.includes("weak-password")) return "Keep your password at least 6 characters long.";
+    if (code.includes("invalid-email")) return "Enter a valid email.";
+    if (code.includes("network")) return "Check your internet connection.";
     if (code.includes("unauthorized-domain"))
-      return "Ye domain Firebase mein authorized nahi hai — deploy par domain authorize karna hoga.";
-    return (err && err.message) || "Kuch ghalat ho gaya, dobara try karo.";
+      return "This domain is not authorized in Firebase — the domain will need to be authorized on deploy.";
+    return (err && err.message) || "Something went wrong, please try again.";
   }
 
   // --------------------------------------------------------------- upgrade
@@ -451,14 +451,14 @@
         const userRef = db.collection("users").doc(uid);
         const recordRef = db.collection("upgrades").doc("mainBalance_" + uid);
         const [userSnap, recordSnap] = await Promise.all([tx.get(userRef), tx.get(recordRef)]);
-        if (!userSnap.exists) throw new Error("Profile nahi mila.");
+        if (!userSnap.exists) throw new Error("Profile not found.");
         const me = userSnap.data();
         if (me.upgradeStatus === true || recordSnap.exists) {
           throw new Error("ALREADY_UPGRADED");
         }
         const balance = Number(me.mainBalance) || 0;
         if (balance < fee) {
-          throw new Error("Balance kam hai — upgrade ke liye " + money(fee) + " chahiye, balance " + money(balance) + " hai.");
+          throw new Error("Low balance — you need " + money(fee) + " to upgrade, your balance is " + money(balance) + ".");
         }
         tx.update(userRef, { mainBalance: balance - fee, upgradeStatus: true, updatedAt: TS() });
         tx.set(recordRef, {
@@ -477,7 +477,7 @@
       try {
         const bonus = await apiPost("/api/upgrade-bonus-settle", {});
         if (bonus && bonus.paid) {
-          toast("Account upgraded ★ — referrer ko " + money(bonus.amount || S.settings.referralBonus) + " bonus bhi mil gaya.");
+          toast("Account upgraded ★ — your referrer also got a " + money(bonus.amount || S.settings.referralBonus) + " bonus.");
         }
       } catch (err) {
         console.warn("upgrade-bonus-settle:", err && err.message);
@@ -485,10 +485,10 @@
       await loadAll();
     } catch (err) {
       if (err && err.message === "ALREADY_UPGRADED") {
-        toast("Account pehle se upgraded hai — koi charge nahi hua.");
+        toast("Account is already upgraded — no charge was made.");
         await loadAll();
       } else {
-        toast((err && err.message) || "Upgrade nahi ho saka.");
+        toast((err && err.message) || "Could not upgrade.");
       }
     } finally {
       S.busy = false;
@@ -531,9 +531,9 @@
         ? '<ol class="steps small">' + steps.map((s) => "<li>" + esc(s) + "</li>").join("") + "</ol>"
         : "") +
       '<div class="task-open-hint">' +
-        (reviseSub ? "Needs Revise — tap karke dobara proof bhejo ›"
-          : maxed ? "Positions puri ho chuki hain (" + maxPos + ")"
-          : "Tap karo — proof submit karo ›") +
+        (reviseSub ? "Needs Revise — tap to submit proof again ›"
+          : maxed ? "Positions are full (" + maxPos + ")"
+          : "Tap to submit proof ›") +
       "</div>" +
       "</article>";
   }
@@ -554,7 +554,7 @@
     }
     return '<section class="card"><h2>Upgrade Account</h2>' +
       '<p class="muted small">Upgrade fee ' + money(S.settings.upgradeFee) +
-      " main balance se kategi. Upgraded account se withdrawal ho sakti hai.</p>" +
+      " will be deducted from your main balance. An upgraded account can withdraw.</p>" +
       '<button class="btn block" data-action="upgrade" ' + (S.busy ? "disabled" : "") +
       ">Upgrade — " + money(S.settings.upgradeFee) + "</button></section>";
   }
@@ -591,10 +591,10 @@
       '<section><div class="row spread"><h2 style="margin:0">Today\'s tasks</h2>' +
         '<button class="link" data-action="go" data-tab="tasks">See all</button></div>' +
         '<div class="list" style="margin-top:10px">' +
-        (todays.length ? todays.map(taskCardHtml).join("") : '<div class="card empty">Abhi koi live task nahi hai.</div>') +
+        (todays.length ? todays.map(taskCardHtml).join("") : '<div class="card empty">No live tasks yet.</div>') +
         "</div></section>" +
       '<section><h2 style="margin:0 0 10px">Notifications</h2><div class="list">' +
-        (notifs || '<div class="card empty">Koi notification nahi.</div>') + "</div></section>"
+        (notifs || '<div class="card empty">No notifications.</div>') + "</div></section>"
     );
   }
 
@@ -622,7 +622,7 @@
         (isRevise
           ? '<button class="btn block" style="margin-top:12px" data-action="open-revise" data-id="' +
             esc(s.id) + '" data-task="' + esc(s.taskId) + '"' +
-            (S.busy ? " disabled" : "") + ">Dobara proof bhejo</button>"
+            (S.busy ? " disabled" : "") + ">Submit proof again</button>"
           : "") +
         "</article>";
     }).join("");
@@ -636,7 +636,7 @@
       "<section>" + categoryChipsHtml("category", live, S.categoryFilter) + "</section>" +
       adsenseHtml() +
       '<section class="list">' +
-        (shown.length ? shown.map(taskCardHtml).join("") : '<div class="card empty">Is category mein koi live task nahi.</div>') +
+        (shown.length ? shown.map(taskCardHtml).join("") : '<div class="card empty">No live tasks in this category.</div>') +
       "</section>" +
       '<section><h2 style="margin:0 0 10px">My submissions</h2>' +
         chipsHtml("submission", [
@@ -647,7 +647,7 @@
           ["revise", "Needs Revise", subCounts.revise],
         ], S.submissionFilter) +
         '<div class="list" style="margin-top:10px">' +
-        (subsHtml || '<div class="card empty">Is filter mein koi submission nahi.</div>') +
+        (subsHtml || '<div class="card empty">No submissions in this filter.</div>') +
         "</div></section>"
     );
   }
@@ -735,7 +735,7 @@
         (r.required ? " *" : " (optional)") + "</p>";
       if (r.type === "screenshot") {
         return '<div class="proof-item">' + head +
-          '<p class="hint">Upload a screenshot (max 2MB, auto-compress ho jayega)</p>' +
+          '<p class="hint">Upload a screenshot (max 2MB, it will be auto-compressed)</p>' +
           '<input type="file" id="proof-file-' + i + '" accept="image/*" />' +
           '<span id="proof-preview-' + i + '"></span></div>';
       }
@@ -746,7 +746,7 @@
     const desc = String(task.description || "").trim();
     const steps = taskSteps(task).map((s) => String(s || "").trim()).filter(Boolean);
     const expected = [...(desc ? [desc] : []), ...steps];
-    if (!expected.length) expected.push("Task complete karo aur neeche apna proof submit karo.");
+    if (!expected.length) expected.push("Complete the task and submit your proof below.");
     const requiredList = reqs.map((r) =>
       esc(r.label) + " — " + (r.type === "screenshot"
         ? "upload a clear screenshot"
@@ -757,7 +757,7 @@
     return '<h2 class="sg-title">' + esc(task.title || "Task") + "</h2>" +
       '<p class="muted small">Reward: <strong>+' + money(task.reward) + "</strong></p>" +
       (reviseSub ? reviseReasonHtml(reviseSub) +
-        '<p class="muted small">Proof theek karke dobara bhejo — ye wahi submission update hogi, nayi nahi banegi.</p>' : "") +
+        '<p class="muted small">Fix your proof and submit it again — this same submission will be updated, a new one will not be created.</p>' : "") +
       posterProfileBoxHtml(task) +
       '<section class="sg-section">' + sgHead("What is expected from freelancers?") +
         '<ol class="sg-list">' + expected.map((s) => "<li>" + esc(s) + "</li>").join("") + "</ol></section>" +
@@ -768,15 +768,15 @@
         '<button class="btn ghost" data-action="close-sheet" style="flex:1">CANCEL</button>' +
         '<button class="btn" data-action="submit-proof" data-id="' + esc(task.id) + '" style="flex:1;background:var(--green);color:#fff" ' +
         (S.busy ? "disabled" : "") + ">" +
-        (S.sheet && S.sheet.submissionId ? "DOBARA PROOF BHEJO" : "SUBMIT PROOFS") +
+        (S.sheet && S.sheet.submissionId ? "SUBMIT PROOF AGAIN" : "SUBMIT PROOFS") +
         "</button></div>";
   }
 
   // Compress screenshot to a data URL that fits a Firestore document (<1MB).
   function fileToDataUrl(file) {
     return new Promise((resolve, reject) => {
-      if (!file.type.startsWith("image/")) return reject(new Error("Sirf image file upload karo."));
-      if (file.size > 8 * 1024 * 1024) return reject(new Error("Image bohat bari hai (max 8MB)."));
+      if (!file.type.startsWith("image/")) return reject(new Error("Upload an image file only."));
+      if (file.size > 8 * 1024 * 1024) return reject(new Error("Image is too large (max 8MB)."));
       const img = new Image();
       const url = URL.createObjectURL(file);
       img.onload = () => {
@@ -789,10 +789,10 @@
         canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
         let dataUrl = canvas.toDataURL("image/jpeg", 0.82);
         if (dataUrl.length > 900000) dataUrl = canvas.toDataURL("image/jpeg", 0.55);
-        if (dataUrl.length > 950000) return reject(new Error("Screenshot compress ke baad bhi bara hai — chhoti image try karo."));
+        if (dataUrl.length > 950000) return reject(new Error("Screenshot is still too large after compression — try a smaller image."));
         resolve(dataUrl);
       };
-      img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("Image parhi nahi ja saki.")); };
+      img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("Could not read the image.")); };
       img.src = url;
     });
   }
@@ -803,7 +803,7 @@
     const reviseSubmissionId = (S.sheet && S.sheet.submissionId) || "";
     const maxPos = Number(task.maxPos) || 1;
     if (!reviseSubmissionId && positionsTaken(taskId) >= maxPos) {
-      toast("Is task par tumhari positions puri ho chuki hain (" + maxPos + ").");
+      toast("Your positions on this task are full (" + maxPos + ").");
       return;
     }
     const reqs = proofRequirements(task);
@@ -824,11 +824,11 @@
         const r = reqs[i];
         if (r.type === "screenshot") {
           const file = captured[i].file;
-          if (!file && r.required) throw new Error(r.label + " ka screenshot zaroori hai.");
+          if (!file && r.required) throw new Error(r.label + " screenshot is required.");
           if (file) screenshotUrl = await fileToDataUrl(file);
         } else {
           const value = captured[i].value;
-          if (!value && r.required) throw new Error(r.label + " ka text proof zaroori hai.");
+          if (!value && r.required) throw new Error(r.label + " text proof is required.");
           if (value) textParts.push(value);
         }
       }
@@ -840,7 +840,7 @@
         });
         S.sheet = null;
         S.submissionFilter = "pending";
-        toast("Dobara proof bhej diya — Pending Rating mein hai, review ka wait karo.");
+        toast("Proof submitted again — it is in Pending Rating, please wait for review.");
       } else {
         await db.collection("task_submissions").add({
           taskId,
@@ -856,12 +856,12 @@
           createdAt: TS(),
         });
         S.sheet = null;
-        toast("Proof submit ho gaya — review ka wait karo.");
+        toast("Proof submitted — please wait for review.");
       }
       await loadAll();
       S.tab = "tasks";
     } catch (err) {
-      toast((err && err.message) || "Proof submit nahi ho saka.");
+      toast((err && err.message) || "Could not submit proof.");
     } finally {
       S.busy = false;
       render();
@@ -874,7 +874,7 @@
       ...S.deposits.map((d) => ({ ...d, _type: "Deposit" })),
       ...S.withdraws.map((w) => ({ ...w, _type: "Withdraw" })),
     ].sort(byNewest);
-    if (!rows.length) return '<div class="card empty">Abhi koi deposit/withdraw history nahi.</div>';
+    if (!rows.length) return '<div class="card empty">No deposit/withdraw history yet.</div>';
     return rows.map((r) => {
       const txHash = r.txHash || r.txid || "";
       const isPendingGateway = r._type === "Deposit" && r.gateway &&
@@ -890,7 +890,7 @@
           ? '<div class="row wrap" style="margin-top:6px"><span class="small mono">Tx: ' +
             esc(shortHash(txHash)) + '</span>' +
             '<button class="btn ghost small-btn" data-action="copy-text" data-text="' +
-            esc(txHash) + '" data-msg="Tx hash copy ho gaya.">Copy</button></div>'
+            esc(txHash) + '" data-msg="Tx hash copied.">Copy</button></div>'
           : "") +
         (isPendingGateway
           ? '<div style="margin-top:8px"><button class="btn secondary small-btn" data-action="gateway-check" data-id="' +
@@ -1009,8 +1009,8 @@
       S.store.loaded = true;
     } catch (err) {
       S.store.error = err && err.status === 503
-        ? "Store abhi available nahi — server par service account set honay ke baad chalega."
-        : "Store load nahi ho saka — refresh karke dobara try karo.";
+        ? "Store is not available yet — it will work after the service account is set on the server."
+        : "Could not load the store — refresh and try again.";
       S.store.loaded = true;
     }
     if (S.profile && S.profile.isAdmin) await loadAdminStore();
@@ -1053,7 +1053,7 @@
     return '<button type="button" class="card store-entry" data-action="open-store">' +
       '<span class="store-entry-ico">\u{1F6CD}</span>' +
       '<span class="store-entry-text"><strong>Store</strong>' +
-      '<span class="small muted">Shopping par cashback' +
+      '<span class="small muted">Cashback on shopping' +
       (t.earned > 0 ? " · earned " + money2(t.earned) : "") + "</span></span>" +
       '<span class="badge">Cashback</span><span class="store-entry-chev">›</span></button>';
   }
@@ -1069,13 +1069,13 @@
       '<div class="row wrap" style="margin:6px 0"><span class="badge">' + storeCatLabel(p.category) + "</span>" +
       '<span class="badge cashback-badge">' + esc(p.cashbackPct) + "% cashback</span>" +
       (p.stock !== null && p.stock !== undefined
-        ? '<span class="small muted">' + (out ? "Stock khatam" : "Stock: " + esc(p.stock)) + "</span>" : "") +
+        ? '<span class="small muted">' + (out ? "Out of stock" : "Stock: " + esc(p.stock)) + "</span>" : "") +
       "</div>" +
       '<div class="row spread"><span class="product-price">' + money2(p.price) + "</span>" +
       '<span class="small earn-amt">+' + money2(cb) + " cashback</span></div>" +
       '<button class="btn block" style="margin-top:10px" data-action="store-buy-open" data-id="' +
       esc(p.id) + '"' + (out || S.busy ? " disabled" : "") + ">" +
-      (out ? "Out of stock" : "Buy karo") + "</button></article>";
+      (out ? "Out of stock" : "Buy") + "</button></article>";
   }
 
   function storeProductsHtml() {
@@ -1084,14 +1084,14 @@
       (S.storeCategory === "all" || p.category === S.storeCategory) &&
       (!q || String(p.name || "").toLowerCase().includes(q) ||
         String(p.description || "").toLowerCase().includes(q)));
-    return '<label class="field"><input type="search" id="store-search" placeholder="Product search karo" value="' +
+    return '<label class="field"><input type="search" id="store-search" placeholder="Search products" value="' +
       esc(S.storeSearch) + '" /></label>' +
       "<section>" + chipsHtml("store", STORE_CATS, S.storeCategory) + "</section>" +
       '<section class="store-grid" id="store-products-list">' +
       (shown.length ? shown.map(productCardHtml).join("")
         : '<div class="card empty store-empty"><div class="store-empty-ico">\u{1F6CD}</div>' +
-          "<strong>Abhi koi product nahi hai</strong>" +
-          '<p class="small muted" style="margin:6px 0 0">Jab admin products lagayega, woh yahan nazar aayen ge.</p></div>') +
+          "<strong>No products yet</strong>" +
+          '<p class="small muted" style="margin:6px 0 0">When the admin adds products, they will appear here.</p></div>') +
       "</section>";
   }
 
@@ -1112,11 +1112,11 @@
 
   function storeShopsHtml() {
     const shops = S.store.shops || [];
-    return '<p class="muted small">Shop par ja kar khareedari karo, phir yahan claim submit karo. ' +
-      "Cashback admin approval ke baad balance mein milega.</p>" +
+    return '<p class="muted small">Go to the shop and make your purchase, then submit your claim here. ' +
+      "Cashback will be added to your balance after admin approval.</p>" +
       '<section class="list">' +
       (shops.length ? shops.map(shopCardHtml).join("")
-        : '<div class="card empty">Abhi koi shop nahi hai. Jab admin shops lagayega, woh yahan nazar aayen gi.</div>') +
+        : '<div class="card empty">No shops yet. When the admin adds shops, they will appear here.</div>') +
       "</section>";
   }
 
@@ -1136,7 +1136,7 @@
       '<div class="small muted">Price ' + money2(o.price) + " · Cashback +" + money2(o.cashback) +
       " (" + esc(o.cashbackPct) + "%) · " + esc(fmtDate(o.createdAt)) + "</div>" +
       (String(o.status).toLowerCase() === "pending"
-        ? '<div class="small muted">Cashback admin approval ke baad milega.</div>' : "") +
+        ? '<div class="small muted">Cashback will be given after admin approval.</div>' : "") +
       "</article>").join("");
     const claimRows = claims.filter(show).map((c) =>
       '<article class="card"><div class="row spread"><strong>\u{1F3EC} ' + esc(c.shopName || "Shop") +
@@ -1152,7 +1152,7 @@
       ], filter) +
       '<section class="list" style="margin-top:10px">' +
       (orderRows + claimRows ||
-        '<div class="card empty">Abhi koi order ya cashback claim nahi hai.</div>') +
+        '<div class="card empty">No orders or cashback claims yet.</div>') +
       "</section>";
   }
 
@@ -1160,18 +1160,18 @@
     const t = cashbackTotals();
     let body = "";
     if (!S.store.loaded) {
-      body = '<div class="card empty">Store load ho raha hai…</div>';
+      body = '<div class="card empty">Loading store…</div>';
     } else if (S.store.error) {
       body = '<div class="card"><div class="error">' + esc(S.store.error) + "</div>" +
-        '<button class="btn secondary block" data-action="store-reload">Dobara try karo</button></div>';
+        '<button class="btn secondary block" data-action="store-reload">Try again</button></div>';
     } else if (S.storeTab === "shops") body = storeShopsHtml();
     else if (S.storeTab === "mine") body = myStoreHtml();
     else body = storeProductsHtml();
     return (
       '<section class="card store-banner"><h2>\u{1F6CD} Store — Cashback</h2>' +
-        '<p class="small" style="margin:0">Yahan shopping karne par <strong>cashback</strong> milega — ' +
-        "khareedari ki raqam ka kuch hissa wapas tumhare balance mein. " +
-        "Cashback admin approval ke baad milega.</p></section>" +
+        '<p class="small" style="margin:0">Shopping here gives you <strong>cashback</strong> — ' +
+        "part of your purchase amount back into your balance. " +
+        "Cashback will be given after admin approval.</p></section>" +
       '<section class="card"><div class="earn-grid">' +
         '<div><div class="earn-head">Cashback earned</div>' +
           '<div class="store-amt">' + money2(t.earned) + "</div></div>" +
@@ -1187,20 +1187,20 @@
 
   function buySheetHtml() {
     const p = (S.store.products || []).find((x) => x.id === S.sheet.id);
-    if (!p) return '<div class="card empty">Product nahi mila.</div>';
+    if (!p) return '<div class="card empty">Product not found.</div>';
     const cb = storeCashback(p.price, p.cashbackPct);
     const balance = Number((S.profile || {}).mainBalance) || 0;
     const after = round2(balance - (Number(p.price) || 0));
-    return "<h2>Buy confirm karo</h2>" +
+    return "<h2>Confirm purchase</h2>" +
       '<section class="sg-section">' + sgHead("Order detail") +
       '<div class="row spread earn-row"><span>' + esc(p.name) + "</span><strong>" + money2(p.price) + "</strong></div>" +
       '<div class="row spread earn-row"><span>Cashback (' + esc(p.cashbackPct) + "%)</span>" +
       '<span class="earn-amt">+' + money2(cb) + "</span></div>" +
-      '<div class="row spread earn-row"><span>Balance abhi</span><span>' + money2(balance) + "</span></div>" +
-      '<div class="row spread earn-row"><span>Buy ke baad balance</span><span>' + money2(after) + "</span></div>" +
-      '<p class="muted small">Price abhi balance se kategi. Cashback ' + money2(cb) +
-      " admin approval ke baad milega. Order reject ho to poori price wapas mil jayegi.</p>" +
-      (after < 0 ? '<div class="error">Balance kam hai — pehle deposit karo.</div>' : "") +
+      '<div class="row spread earn-row"><span>Current balance</span><span>' + money2(balance) + "</span></div>" +
+      '<div class="row spread earn-row"><span>Balance after purchase</span><span>' + money2(after) + "</span></div>" +
+      '<p class="muted small">The price will be deducted from your balance now. Cashback ' + money2(cb) +
+      " will be given after admin approval. If the order is rejected, the full price will be refunded.</p>" +
+      (after < 0 ? '<div class="error">Low balance — please deposit first.</div>' : "") +
       "</section>" +
       '<div class="row" style="margin-top:16px">' +
       '<button class="btn ghost" data-action="close-sheet" style="flex:1">CANCEL</button>' +
@@ -1221,12 +1221,12 @@
         esc(sh.cashbackPct) + "% cashback</option>").join("") + "</select></label>" +
       '<label class="field">Order amount (USD)<input type="number" id="claim-amount" min="0" step="0.01" inputmode="decimal" placeholder="50" /></label>' +
       '<div class="small muted" id="claim-preview">' +
-      (shop ? "Cashback: order amount ka " + esc(shop.cashbackPct) + "% milega (admin approval ke baad)." : "") +
+      (shop ? "Cashback: you will get " + esc(shop.cashbackPct) + "% of the order amount (after admin approval)." : "") +
       "</div>" +
-      '<label class="field">Order ID / text proof<input type="text" id="claim-ref" placeholder="Order ID likho" /></label>' +
+      '<label class="field">Order ID / text proof<input type="text" id="claim-ref" placeholder="Enter order ID" /></label>' +
       '<label class="field">Screenshot (optional)<input type="file" id="claim-file" accept="image/*" /></label>' +
       '<span id="claim-preview-img"></span>' +
-      '<p class="muted small">Order ID/text ya screenshot — ek zaroor do. Cashback admin approval ke baad balance mein milega.</p>' +
+      '<p class="muted small">Order ID/text or screenshot — provide at least one. Cashback will be added to your balance after admin approval.</p>' +
       "</section>" +
       '<div class="row" style="margin-top:16px">' +
       '<button class="btn ghost" data-action="close-sheet" style="flex:1">CANCEL</button>' +
@@ -1242,11 +1242,11 @@
       const data = await apiPost("/api/store/buy", { productId, clientRequestId });
       S.sheet = null;
       S.storeTab = "mine";
-      toast("Order ho gaya — cashback admin approval ke baad milega.");
+      toast("Order placed — cashback will be given after admin approval.");
       await loadAll();
       if (data && data.order) { /* state refresh ho gaya loadAll se */ }
     } catch (err) {
-      toast((err && err.message) || "Order nahi ho saka.");
+      toast((err && err.message) || "Could not place the order.");
     } finally {
       S.busy = false; render();
     }
@@ -1259,20 +1259,20 @@
     const orderRef = ((document.getElementById("claim-ref") || {}).value || "").trim();
     const fileInput = document.getElementById("claim-file");
     const file = fileInput && fileInput.files && fileInput.files[0];
-    if (!shopId) return toast("Shop choose karo.");
-    if (!(amount > 0)) return toast("Order amount sahi likho.");
-    if (amount > 10000) return toast("Order amount $10,000 tak ho sakta hai.");
-    if (!orderRef && !file) return toast("Order ID/text proof ya screenshot zaroor do.");
+    if (!shopId) return toast("Choose a shop.");
+    if (!(amount > 0)) return toast("Enter the correct order amount.");
+    if (amount > 10000) return toast("Order amount can be up to $10,000.");
+    if (!orderRef && !file) return toast("Provide an order ID/text proof or a screenshot.");
     S.busy = true; render();
     try {
       const screenshotUrl = file ? await fileToDataUrl(file) : "";
       await apiPost("/api/store/claim", { shopId, amount, orderRef, screenshotUrl });
       S.sheet = null;
       S.storeTab = "mine";
-      toast("Claim submit ho gaya — cashback admin approval ke baad milega.");
+      toast("Claim submitted — cashback will be given after admin approval.");
       await loadAll();
     } catch (err) {
-      toast((err && err.message) || "Claim submit nahi ho saka.");
+      toast((err && err.message) || "Could not submit the claim.");
     } finally {
       S.busy = false; render();
     }
@@ -1510,7 +1510,7 @@
     const rate = Number(S.settings && S.settings.pkrRate) || 0;
     if (!(rate > 0)) return "";
     const usd = (Number(pkr) || 0) / rate;
-    return "≈ " + money(Math.round(usd * 100) / 100) + " credit hoga (rate Rs " + rate + " / $1)";
+    return "≈ " + money(Math.round(usd * 100) / 100) + " will be credited (rate Rs " + rate + " / $1)";
   }
 
   function autoDepositHtml() {
@@ -1524,9 +1524,9 @@
     let body = "";
     if (choice === "easypaisa") {
       if (!cfg.easypaisaConfigured) {
-        body = '<p class="muted small">Easypaisa auto deposit abhi available nahi — admin ne gateway set nahi kiya. Manual deposit use karo.</p>';
+        body = '<p class="muted small">Easypaisa auto deposit is not available yet — the admin has not set up the gateway. Use manual deposit.</p>';
       } else if (!(rate > 0)) {
-        body = '<div class="error">Admin ne abhi PKR rate set nahi kiya (Admin → Settings → PKR rate) — Easypaisa auto deposit rate set honay ke baad chalega. Manual deposit use karo.</div>';
+        body = '<div class="error">The admin has not set the PKR rate yet (Admin → Settings → PKR rate) — Easypaisa auto deposit will work after the rate is set. Use manual deposit.</div>';
       } else {
         body =
           '<label class="field">Amount (PKR)<input type="number" id="auto-amount" min="0" step="1" inputmode="numeric" placeholder="300" value="' +
@@ -1534,17 +1534,17 @@
           '<div class="small muted" id="easypaisa-preview">' + esc(easypaisaPreviewText(S.autoDepDraft.amount)) + "</div>" +
           '<label class="field">Easypaisa phone number<input type="tel" id="auto-phone" inputmode="tel" autocomplete="tel" placeholder="03xx-xxxxxxx" value="' +
             esc(S.autoDepDraft.phone) + '" /></label>' +
-          (cfg.easypaisaTestMode ? '<div class="notice">Test mode on hai — asal paisay nahi kategay.</div>' : "") +
+          (cfg.easypaisaTestMode ? '<div class="notice">Test mode is on — no real money will be deducted.</div>' : "") +
           '<button class="btn block" data-action="gateway-pay" ' + (S.busy ? "disabled" : "") + ">Pay with Easypaisa</button>";
       }
     } else {
       if (!cfg.binancePayConfigured) {
-        body = '<p class="muted small">Binance Pay auto deposit abhi available nahi — admin ne gateway set nahi kiya. Manual deposit use karo.</p>';
+        body = '<p class="muted small">Binance Pay auto deposit is not available yet — the admin has not set up the gateway. Use manual deposit.</p>';
       } else {
         body =
           '<label class="field">Amount ($)<input type="number" id="auto-amount" min="0" step="0.01" inputmode="decimal" placeholder="1" value="' +
             esc(S.autoDepDraft.amount) + '" /></label>' +
-          (cfg.binancePayTestMode ? '<div class="notice">Test mode on hai — asal paisay nahi kategay.</div>' : "") +
+          (cfg.binancePayTestMode ? '<div class="notice">Test mode is on — no real money will be deducted.</div>' : "") +
           '<button class="btn block" data-action="gateway-pay" ' + (S.busy ? "disabled" : "") + ">Pay with Binance Pay</button>";
       }
     }
@@ -1553,19 +1553,19 @@
     const pend = S.gatewayPending;
     if (pend && pend.paymentId) {
       pendingHtml = '<div class="notice" style="margin-top:12px">' +
-        "<strong>Payment pending hai — " + esc(methodLabel(pend)) + " · " + money(pend.amountUsd) +
+        "<strong>Payment is pending — " + esc(methodLabel(pend)) + " · " + money(pend.amountUsd) +
         (pend.amountPkr ? " (Rs " + esc(pend.amountPkr) + ")" : "") + "</strong>" +
         (pend.instructions ? '<div style="margin-top:6px">' + esc(pend.instructions) + "</div>" : "") +
         (pend.checkoutUrl
           ? '<div style="margin-top:8px"><a class="btn secondary small-btn" href="' + esc(pend.checkoutUrl) +
-            '" target="_blank" rel="noopener noreferrer">Payment page kholo</a></div>'
+            '" target="_blank" rel="noopener noreferrer">Open payment page</a></div>'
           : "") +
         (pend.qrContent
           ? '<div class="code-box mono" style="margin-top:8px">' + esc(pend.qrContent) + "</div>" +
             '<button class="btn ghost small-btn" data-action="copy-text" data-text="' + esc(pend.qrContent) +
-            '" data-msg="QR content copy ho gaya.">Copy QR content</button>'
+            '" data-msg="QR content copied.">Copy QR content</button>'
           : "") +
-        '<div class="small" style="margin-top:8px">Payment karne ke baad neeche wala button dabao — server khud verify karke balance credit karega.</div>' +
+        '<div class="small" style="margin-top:8px">After making the payment, tap the button below — the server will verify it itself and credit your balance.</div>' +
         '<button class="btn block" style="margin-top:8px" data-action="gateway-check" data-id="' +
           esc(pend.paymentId) + '" ' + (S.busy ? "disabled" : "") + ">Check &amp; credit</button></div>";
     }
@@ -1582,13 +1582,13 @@
         ).join("") + "</div>"
       : "";
     return '<section class="card"><h2>Auto deposit</h2>' +
-      '<p class="muted small">Gateway se pay karo — payment confirm hotay hi balance khud credit ho jayega, admin approval nahi chahiye.</p>' +
+      '<p class="muted small">Pay through the gateway — as soon as the payment is confirmed, your balance will be credited automatically, no admin approval needed.</p>' +
       '<div class="chips">' +
         gwBtn("binance-pay", "Binance Pay", cfg.binancePayConfigured) +
         gwBtn("easypaisa", "Easypaisa", cfg.easypaisaConfigured) +
       "</div>" +
       (!cfg.binancePayConfigured && !cfg.easypaisaConfigured
-        ? '<p class="muted small" style="margin-top:10px">Auto deposit abhi available nahi — admin ne gateway set nahi kiya. Upar wala Manual Deposit use karo.</p>'
+        ? '<p class="muted small" style="margin-top:10px">Auto deposit is not available yet — the admin has not set up the gateway. Use the Manual Deposit above.</p>'
         : "") +
       body +
       (S.gatewayMessage ? '<div class="notice" style="margin-top:12px">' + esc(S.gatewayMessage) + "</div>" : "") +
@@ -1601,11 +1601,11 @@
     const gateway = S.gatewayChoice;
     const amount = Number(S.autoDepDraft.amount);
     const phone = String(S.autoDepDraft.phone || "").trim();
-    if (!(amount > 0)) return toast(gateway === "easypaisa" ? "Amount PKR mein theek likho." : "Amount theek likho.");
+    if (!(amount > 0)) return toast(gateway === "easypaisa" ? "Enter the correct amount in PKR." : "Enter the correct amount.");
     if (gateway === "easypaisa") {
       if (!((Number(S.settings.pkrRate) || 0) > 0))
-        return toast("Admin ne abhi PKR rate set nahi kiya.");
-      if (!phone) return toast("Easypaisa phone number likho.");
+        return toast("The admin has not set the PKR rate yet.");
+      if (!phone) return toast("Enter your Easypaisa phone number.");
     }
     S.busy = true; S.gatewayMessage = ""; render();
     try {
@@ -1618,14 +1618,14 @@
         checkoutUrl: r.checkoutUrl || "", qrContent: r.qrContent || "",
         instructions: r.instructions || "",
       };
-      S.gatewayMessage = "Payment bana di hai — instructions ke mutabiq pay karo, phir 'Check & credit' dabao.";
+      S.gatewayMessage = "Payment created — pay as instructed, then tap 'Check & credit'.";
       await loadAll();
     } catch (err) {
       if (err && (err.code === "gateway-not-configured" || err.status === 503)) {
-        S.gatewayMessage = "Ye gateway abhi available nahi — admin ne gateway set nahi kiya. Manual deposit use karo.";
+        S.gatewayMessage = "This gateway is not available yet — the admin has not set up the gateway. Use manual deposit.";
         await loadServerConfig();
       } else {
-        S.gatewayMessage = (err && err.message) || "Payment nahi ban saki.";
+        S.gatewayMessage = (err && err.message) || "Could not create the payment.";
       }
     } finally { S.busy = false; render(); }
   }
@@ -1638,14 +1638,14 @@
       if (r && r.paid) {
         if (S.gatewayPending && S.gatewayPending.paymentId === paymentId) S.gatewayPending = null;
         S.gatewayMessage = "";
-        toast("Payment confirm ho gayi — " + money(r.amount) + " balance mein credit ho gaya.");
+        toast("Payment confirmed — " + money(r.amount) + " credited to your balance.");
         await loadAll();
       } else {
-        S.gatewayMessage = "Payment abhi confirm nahi hui — pehle gateway par payment mukammal karo, phir dobara 'Check & credit' dabao.";
-        toast("Payment abhi confirm nahi hui.");
+        S.gatewayMessage = "Payment is not confirmed yet — first complete the payment on the gateway, then tap 'Check & credit' again.";
+        toast("Payment is not confirmed yet.");
       }
     } catch (err) {
-      S.gatewayMessage = (err && err.message) || "Payment check nahi ho saki.";
+      S.gatewayMessage = (err && err.message) || "Could not check the payment.";
     } finally { S.busy = false; render(); }
   }
 
@@ -1655,22 +1655,22 @@
     const network = usdtNetworkLabel();
     if (!address) {
       return '<section class="card"><h2>USDT (wallet) deposit</h2>' +
-        '<p class="muted small">Admin ne abhi USDT address set nahi kiya — ye deposit abhi available nahi. Manual deposit use karo.</p></section>';
+        '<p class="muted small">The admin has not set a USDT address yet — this deposit is not available yet. Use manual deposit.</p></section>';
     }
     const bySender = S.usdtDepDraft.mode !== "txid";
     return '<section class="card"><h2>USDT (wallet) deposit</h2>' +
-      '<p class="muted small">Neeche walay address par <strong>' + network + '</strong> network se USDT bhejo, phir amount aur apna bhejne wala wallet address likh kar verify karo — txid nahi chahiye, app khud payment dhoondh kar credit karegi.</p>' +
+      '<p class="muted small">Send USDT on the <strong>' + network + '</strong> network to the address below, then enter the amount and your sending wallet address to verify — no txid is needed, the app will find the payment itself and credit you.</p>' +
       '<div class="small muted">Network: <strong>' + network + "</strong></div>" +
       '<div class="code-box mono">' + esc(address) + "</div>" +
       '<button class="btn secondary small-btn" data-action="copy-text" data-text="' + esc(address) +
-        '" data-msg="USDT address copy ho gaya.">Copy address</button>' +
-      '<div class="warn" style="margin-top:12px">Sirf sahi network (' + network +
-        ') par bhejo — ghalat network par bheje gaye paisay wapas nahi milenge.</div>' +
-      '<p class="muted small">Apne wallet se bheja hai to address dalo; Binance/exchange se bheja hai to txid wala tareeqa use karo.</p>' +
+        '" data-msg="USDT address copied.">Copy address</button>' +
+      '<div class="warn" style="margin-top:12px">Only send on the correct network (' + network +
+        ') — money sent on the wrong network cannot be recovered.</div>' +
+      '<p class="muted small">If you sent it from your own wallet, enter the address; if you sent it from Binance/an exchange, use the txid method.</p>' +
       (bySender
         ? '<label class="field">Amount ($)<input type="number" id="usdt-amount" min="0" step="0.01" inputmode="decimal" placeholder="1" value="' +
             esc(S.usdtDepDraft.amount) + '" /></label>' +
-          '<label class="field">Bhejne wala wallet address<input type="text" id="usdt-sender" autocomplete="off" placeholder="' +
+          '<label class="field">Sender wallet address<input type="text" id="usdt-sender" autocomplete="off" placeholder="' +
             (network === "TRC20" ? "T…" : "0x…") + '" value="' +
             esc(S.usdtDepDraft.sender) + '" /></label>'
         : '<label class="field">Transaction ID (txid)<input type="text" id="usdt-txid" autocomplete="off" placeholder="0x…" value="' +
@@ -1681,7 +1681,7 @@
         ">Verify &amp; credit</button>" +
       '<button class="btn secondary small-btn" data-action="usdt-deposit-mode" data-mode="' +
         (bySender ? "txid" : "sender") + '">' +
-        (bySender ? "Txid se verify karo" : "Address se verify karo (txid ke baghair)") +
+        (bySender ? "Verify with txid" : "Verify with address (without txid)") +
         "</button></section>";
   }
 
@@ -1691,21 +1691,21 @@
     const txid = String(S.usdtDepDraft.txid || "").trim();
     const senderAddress = String(S.usdtDepDraft.sender || "").trim();
     const amount = Number(S.usdtDepDraft.amount);
-    if (!(amount > 0)) return toast("Amount theek likho.");
-    if (bySender && !senderAddress) return toast("Bhejne wala wallet address likho.");
-    if (!bySender && !txid) return toast("Transaction ID (txid) likho.");
+    if (!(amount > 0)) return toast("Enter the correct amount.");
+    if (bySender && !senderAddress) return toast("Enter the sender wallet address.");
+    if (!bySender && !txid) return toast("Enter the transaction ID (txid).");
     S.busy = true; render();
     try {
       const r = bySender
         ? await apiPost("/api/usdt/verify-deposit-by-sender", { amount, senderAddress })
         : await apiPost("/api/usdt/verify-deposit", { txid, amount });
       S.usdtDepDraft = { txid: "", amount: "", sender: "", mode: S.usdtDepDraft.mode };
-      toast("USDT deposit confirm ho gaya — " + money(r.amount != null ? r.amount : amount) + " credit ho gaya.");
+      toast("USDT deposit confirmed — " + money(r.amount != null ? r.amount : amount) + " credited.");
       await loadAll();
     } catch (err) {
       // Refusals (wrong amount/address, unconfirmed, reused txid) server
       // clear message mein deta hai — waisa hi dikhao.
-      toast((err && err.message) || "USDT deposit verify nahi ho saka.");
+      toast((err && err.message) || "Could not verify the USDT deposit.");
     } finally { S.busy = false; render(); }
   }
 
@@ -1713,13 +1713,13 @@
     const s = S.settings || {};
     const instructions = s.depositInstructions || s.manualDepositInstructions || "";
     return "<h2>Manual deposit</h2>" +
-      '<p class="muted small">Pehle payment bhejo, phir yahan request submit karo. Admin approve karega to balance credit hoga.</p>' +
+      '<p class="muted small">First send the payment, then submit your request here. Your balance will be credited when the admin approves.</p>' +
       (instructions ? '<div class="notice">' + esc(instructions) + "</div>" : "") +
       '<label class="field">Method<select id="dep-method">' +
         '<option value="Easypaisa">Easypaisa</option>' +
         '<option value="Binance USDT">Binance USDT</option></select></label>' +
       '<label class="field">Amount ($)<input type="number" id="dep-amount" min="0" step="0.01" inputmode="decimal" placeholder="1" /></label>' +
-      '<label class="field">Reference / transaction ID<span class="hint">Payment ka reference likho</span>' +
+      '<label class="field">Reference / transaction ID<span class="hint">Enter the payment reference</span>' +
         '<input type="text" id="dep-reference" placeholder="Reference" /></label>' +
       '<label class="field">Payment screenshot (optional)<input type="file" id="dep-file" accept="image/*" /></label>' +
       '<div class="row" style="margin-top:16px">' +
@@ -1733,8 +1733,8 @@
     const amount = Number(document.getElementById("dep-amount").value);
     const reference = document.getElementById("dep-reference").value.trim();
     const file = (document.getElementById("dep-file").files || [])[0];
-    if (!(amount > 0)) return toast("Amount theek likho.");
-    if (!reference && !file) return toast("Reference ya screenshot zaroori hai.");
+    if (!(amount > 0)) return toast("Enter the correct amount.");
+    if (!reference && !file) return toast("A reference or screenshot is required.");
     S.busy = true; render();
     try {
       const screenshotUrl = file ? await fileToDataUrl(file) : "";
@@ -1743,10 +1743,10 @@
         status: "pending", createdAt: TS(),
       });
       S.sheet = null;
-      toast("Deposit request submit ho gayi — admin approval ka wait karo.");
+      toast("Deposit request submitted — please wait for admin approval.");
       await loadAll();
     } catch (err) {
-      toast((err && err.message) || "Deposit request nahi gayi.");
+      toast((err && err.message) || "Deposit request could not be sent.");
     } finally { S.busy = false; render(); }
   }
 
@@ -1763,17 +1763,17 @@
     const min = isAuto ? usdtAutoWithdrawMin() : S.settings.minWithdrawal;
     return "<h2>Withdraw</h2>" +
       (isAuto
-        ? '<div class="notice">USDT auto withdraw on hai — amount foran tumharay wallet address par bhej diya jayega, admin approval nahi chahiye. Minimum ' +
+        ? '<div class="notice">USDT auto withdraw is on — the amount will be sent to your wallet address right away, no admin approval needed. Minimum ' +
           money(min) + ".</div>"
         : '<p class="muted small">Minimum ' + money(min) +
-          ". Admin approval ke baad payment 7 business days ke andar hoti hai.</p>") +
+          ". Payment is made within 7 business days after admin approval.</p>") +
       '<label class="field">Method<select id="wd-method">' +
         '<option value="Easypaisa"' + (d.method === "Easypaisa" ? " selected" : "") + ">Easypaisa</option>" +
         '<option value="Binance USDT"' + (d.method === "Binance USDT" ? " selected" : "") + ">Binance USDT</option></select></label>" +
       '<label class="field">' + (isAuto ? "USDT wallet address" : "Account") +
         '<span class="hint">' + (isAuto
-          ? usdtNetworkLabel() + " network ka apna USDT address likho — ghalat address par paisay wapas nahi milenge"
-          : "Easypaisa number ya Binance USDT UID/address — sirf yahan likho, chat mein nahi") + "</span>" +
+          ? usdtNetworkLabel() + " network: enter your own USDT address — money sent to a wrong address cannot be recovered"
+          : "Easypaisa number or Binance USDT UID/address — enter it only here, not in chat") + "</span>" +
         '<input type="text" id="wd-account" placeholder="' + (isAuto ? "Wallet address" : "Account") +
         '" autocomplete="off" value="' + esc(d.account) + '" /></label>' +
       '<label class="field">Amount ($)<input type="number" id="wd-amount" min="0" step="0.01" inputmode="decimal" placeholder="1" value="' +
@@ -1787,11 +1787,11 @@
   function withdrawSuccessSheetHtml() {
     const txHash = S.sheet.txHash || "";
     return "<h2>Withdrawal sent ✓</h2>" +
-      '<p class="muted">' + money(S.sheet.amount) + " USDT tumharay wallet address par bhej diya gaya hai.</p>" +
+      '<p class="muted">' + money(S.sheet.amount) + " USDT has been sent to your wallet address.</p>" +
       (txHash
         ? '<div class="small muted">Transaction hash</div><div class="code-box mono">' + esc(txHash) + "</div>" +
           '<button class="btn secondary small-btn" data-action="copy-text" data-text="' + esc(txHash) +
-          '" data-msg="Tx hash copy ho gaya.">Copy tx hash</button>'
+          '" data-msg="Tx hash copied.">Copy tx hash</button>'
         : "") +
       '<button class="btn block" data-action="close-sheet" style="margin-top:16px">Done</button>';
   }
@@ -1809,11 +1809,11 @@
     const account = String(S.wdDraft.account || "").trim();
     const amount = Number(S.wdDraft.amount);
     const isAuto = method === "Binance USDT" && usdtAutoWithdrawOn();
-    if (!account) return toast(isAuto ? "USDT wallet address likho." : "Account likho.");
+    if (!account) return toast(isAuto ? "Enter your USDT wallet address." : "Enter your account.");
     const min = isAuto ? usdtAutoWithdrawMin() : S.settings.minWithdrawal;
     if (!(amount >= min))
-      return toast("Minimum withdrawal " + money(min) + " hai.");
-    if (amount > (Number(p.mainBalance) || 0)) return toast("Balance kam hai.");
+      return toast("Minimum withdrawal is " + money(min) + ".");
+    if (amount > (Number(p.mainBalance) || 0)) return toast("Low balance.");
     S.busy = true; render();
     try {
       if (isAuto) {
@@ -1824,7 +1824,7 @@
         const r = await apiPost("/api/usdt/auto-withdraw", { amount, address: account, clientRequestId });
         S.wdDraft = { method: "Binance USDT", account: "", amount: "" };
         S.sheet = { type: "withdraw-success", txHash: r.txHash || "", amount: r.amount != null ? r.amount : amount };
-        toast("Withdrawal bhej diya gaya ✓");
+        toast("Withdrawal sent ✓");
         await loadAll();
       } else {
         // No debit at request time: balance is debited on admin approval
@@ -1835,7 +1835,7 @@
         });
         S.wdDraft = { method, account: "", amount: "" };
         S.sheet = null;
-        toast("Withdrawal request submit ho gayi — approval ke baad 7 business days mein payment hogi.");
+        toast("Withdrawal request submitted — payment will be made within 7 business days after approval.");
         await loadAll();
       }
     } catch (err) {
@@ -1843,15 +1843,15 @@
         S.sheet = { type: "upgrade-first" };
       } else {
         // Insufficient hot wallet/gas/balance/minimum — server ka clear message.
-        toast((err && err.message) || "Withdrawal nahi ho saki.");
+        toast((err && err.message) || "Could not make the withdrawal.");
       }
     } finally { S.busy = false; render(); }
   }
 
   function upgradeFirstSheetHtml() {
     return "<h2>Upgrade first</h2>" +
-      '<p class="muted">Withdrawal ke liye pehle account upgrade karo — fee ' +
-      money(S.settings.upgradeFee) + " main balance se kategi.</p>" +
+      '<p class="muted">Upgrade your account first to withdraw — the fee of ' +
+      money(S.settings.upgradeFee) + " will be deducted from your main balance.</p>" +
       '<div class="row" style="margin-top:16px">' +
         '<button class="btn ghost" data-action="close-sheet" style="flex:1">CANCEL</button>' +
         '<button class="btn" data-action="upgrade" style="flex:1">Upgrade — ' + money(S.settings.upgradeFee) + "</button></div>";
@@ -1886,7 +1886,7 @@
       }
       return true;
     });
-    if (!shown.length) return '<div class="card empty">Koi team member match nahi hua.</div>';
+    if (!shown.length) return '<div class="card empty">No team member matched.</div>';
     return shown.map((r) =>
       '<article class="card"><div class="row spread"><strong>' + esc(r.referredName || "Member") + "</strong>" +
       (referralUpgraded(r) ? '<span class="badge upgraded">★ Upgraded</span>' : statusPill(r.status)) + "</div>" +
@@ -1912,15 +1912,15 @@
         '<label class="field">Referral link<input type="text" id="ref-link" readonly value="' + esc(link) + '" /></label>' +
         '<div class="row"><button class="btn" data-action="share-link" style="flex:1">Share</button>' +
         '<button class="btn ghost" data-action="copy-link" style="flex:1">Copy link</button></div>' +
-        '<p class="muted small">Referred member upgrade kare to tumhein ' + money(S.settings.referralBonus) +
-        " bonus milega, aur un ki task earning par 10% commission.</p></section>" +
+        '<p class="muted small">When a referred member upgrades, you get a ' + money(S.settings.referralBonus) +
+        " bonus, plus 10% commission on their task earnings.</p></section>" +
       '<section><h2 style="margin:0 0 10px">My referrals</h2>' +
         chipsHtml("team", [
           ["all", "All", counts.all],
           ["upgraded", "Upgraded", counts.upgraded],
           ["not-upgraded", "Not upgraded", counts["not-upgraded"]],
         ], S.teamFilter) +
-        '<label class="field"><input type="search" id="team-search" placeholder="Naam ya email search karo" value="' +
+        '<label class="field"><input type="search" id="team-search" placeholder="Search by name or email" value="' +
         esc(S.teamSearch) + '" /></label>' +
         '<div class="list" id="team-list">' + teamListHtml() + "</div></section>"
     );
@@ -1993,13 +1993,15 @@
     }
     return data;
   }
-  function apiErrorToast(err, fallback) {
+  function apiErrorToast(err, fallback, userFacing) {
     if (err && err.status === 503) {
-      toast("Server settlement not configured yet — server par service account set honay ke baad ye chalega.");
+      toast(userFacing
+        ? "Server settlement is not configured yet — this will work after the service account is set on the server."
+        : "Server settlement not configured yet — server par service account set honay ke baad ye chalega.");
     } else if (err && err.status === 409) {
-      toast("Ye pehle hi review ho chuka hai.");
+      toast(userFacing ? "This has already been reviewed." : "Ye pehle hi review ho chuka hai.");
     } else {
-      toast((err && err.message) || fallback || "Request nahi ho saki.");
+      toast((err && err.message) || fallback || (userFacing ? "Could not complete the request." : "Request nahi ho saki."));
     }
   }
 
@@ -2062,9 +2064,9 @@
   async function copyText(text, okMsg) {
     try {
       await navigator.clipboard.writeText(String(text || ""));
-      toast(okMsg || "Copy ho gaya.");
+      toast(okMsg || "Copied.");
     } catch (err) {
-      toast("Copy nahi ho saka — manually copy karo.");
+      toast("Could not copy — please copy it manually.");
     }
   }
 
@@ -2083,7 +2085,7 @@
       if (!S.user) return;
       S.sheet = null; S.page = null; S.draft = null; S.menuOpen = false;
       try { await auth.signOut(); } catch (err) { console.warn(err); }
-      toast("Auto logout — dobara login karo");
+      toast("Auto logout — please log in again");
     }, mins * 60 * 1000);
   }
   function noteActivity() {
@@ -2287,8 +2289,10 @@
         (S.busy ? "disabled" : "") + ">Approve</button></div>";
     }
     if (st === "revise") {
-      return '<p class="small muted" style="margin-top:10px">Worker proof revise kar raha hai — ' +
-        "dobara proof aane par Pending Rating mein aa jayega.</p>" +
+      return '<p class="small muted" style="margin-top:10px">' +
+        (source === "poster"
+          ? "The worker is revising the proof — it will move to Pending Rating when the new proof arrives."
+          : "Worker proof revise kar raha hai — dobara proof aane par Pending Rating mein aa jayega.") + "</p>" +
         '<div class="row" style="margin-top:8px">' +
         '<button class="btn ghost" ' + decide + ' data-decision="reject" style="flex:1" ' +
         (S.busy ? "disabled" : "") + ">Reject</button></div>";
@@ -2296,15 +2300,19 @@
     return "";
   }
   function reviseReasonSheetHtml() {
+    const poster = S.sheet && S.sheet.source === "poster";
     return "<h2>Needs Revise</h2>" +
-      '<p class="muted small">Worker ko wajah likho — kya theek karke dobara bhejna hai. ' +
-      "Paisa nahi katega, slot usi ke paas rahega.</p>" +
-      '<label class="field">Wajah<textarea id="revise-reason" maxlength="500" ' +
-      'placeholder="Maslan: Screenshot saaf nahi hai, dobara clear screenshot bhejo"></textarea></label>' +
+      '<p class="muted small">' + (poster
+        ? "Write the reason for the worker — what to fix and submit again. No money will be deducted, and the slot stays with them."
+        : "Worker ko wajah likho — kya theek karke dobara bhejna hai. Paisa nahi katega, slot usi ke paas rahega.") + "</p>" +
+      '<label class="field">' + (poster ? "Reason" : "Wajah") + '<textarea id="revise-reason" maxlength="500" ' +
+      'placeholder="' + (poster
+        ? "Example: The screenshot is not clear, please send a clear screenshot again"
+        : "Maslan: Screenshot saaf nahi hai, dobara clear screenshot bhejo") + '"></textarea></label>' +
       '<div class="row" style="margin-top:16px">' +
       '<button class="btn ghost" data-action="close-sheet" style="flex:1">CANCEL</button>' +
       '<button class="btn" data-action="send-revise" style="flex:1" ' +
-      (S.busy ? "disabled" : "") + ">Revise maango</button></div>";
+      (S.busy ? "disabled" : "") + ">" + (poster ? "Request revise" : "Revise maango") + "</button></div>";
   }
   const proofMediaHtml = (s) =>
     (s.screenshotUrl ? '<img class="thumb review-thumb" alt="Proof screenshot" src="' + esc(s.screenshotUrl) + '" />' : "") +
@@ -2440,16 +2448,16 @@
   }
   function editValidate(o) {
     if (!Number.isInteger(o.newWorkers) || o.newWorkers < 1 || o.newWorkers > 10000)
-      return "Workers needed 1–10000 ke darmiyan rakho.";
+      return "Keep Workers needed between 1–10000.";
     if (o.newRewardCents < POSTER_REWARD_MIN_CENTS || o.newRewardCents > POSTER_REWARD_MAX_CENTS)
-      return "Workers will earn $0.10–$5.00 ke darmiyan rakho.";
+      return "Keep Workers will earn between $0.10–$5.00.";
     if (o.newWorkers < o.approved + o.pending)
-      return "Workers " + (o.approved + o.pending) + " se kam nahi ho sakte — itne approved/pending hain.";
+      return "Workers cannot be less than " + (o.approved + o.pending) + " — that many are already approved/pending.";
     if (o.pending > 0 && o.newRewardCents !== o.oldRewardCents)
-      return "Pending/Needs Revise submissions hain — pehle unhein approve/reject karo, phir reward change hoga. Workers barha sakte ho.";
+      return "There are Pending/Needs Revise submissions — approve/reject them first, then the reward can change. You can increase workers.";
     if (o.deltaCents > o.balanceCents)
-      return "Balance kam hai — edit ke liye " + money(o.deltaCents / 100) +
-        " aur chahiye, balance " + money(o.balanceCents / 100) + " hai.";
+      return "Low balance — this edit needs " + money(o.deltaCents / 100) +
+        " more, your balance is " + money(o.balanceCents / 100) + ".";
     return null;
   }
   const pendingCountForTask = (taskId) =>
@@ -2468,21 +2476,21 @@
     return { task, approved, pending: pendingCountForTask(S.draft.taskId), calc, deltaCents, moneyChanged };
   }
   const editDeltaText = (deltaCents) => deltaCents > 0
-    ? "Balance se " + money(deltaCents / 100) + " katega"
-    : deltaCents < 0 ? money(-deltaCents / 100) + " balance mein wapas milega"
-    : "Balance mein koi change nahi";
+    ? money(deltaCents / 100) + " will be deducted from your balance"
+    : deltaCents < 0 ? money(-deltaCents / 100) + " will be returned to your balance"
+    : "No change to your balance";
 
   const posterFeeNote = () => {
     const posted = posterPostedCount();
     return posted < FREE_FEE_TASKS
-      ? "Pehle 10 tasks par platform fee nahi — is task ke saath " +
-        (FREE_FEE_TASKS - posted) + " free-fee task baqi hain."
-      : "Pehle 10 free-fee tasks ho chuke hain — ab har task par $1 platform fee lagegi.";
+      ? "No platform fee on the first 10 tasks — with this task, " +
+        (FREE_FEE_TASKS - posted) + " free-fee task(s) remain."
+      : "The first 10 free-fee tasks are done — now a $1 platform fee applies to every task.";
   };
 
   function postFormHtml() {
     const d = S.draft;
-    if (!d) return '<div class="card empty">Form load nahi hua.</div>';
+    if (!d) return '<div class="card empty">Form did not load.</div>';
     const admin = d.kind === "admin";
     const steps = d.taskSteps.map((s, i) =>
       '<div class="step-row"><span class="step-num">Step ' + (i + 1) + "</span>" +
@@ -2505,12 +2513,12 @@
         editDeltaText(edit.deltaCents) + "</strong></div>" +
         '<div class="small muted" id="hold-breakdown">Approved ' + edit.approved +
         " · Pending " + edit.pending + " · Remaining slots " + edit.calc.remaining +
-        " · Abhi held " + money(edit.calc.heldCents / 100) + "</div>" +
-        '<div class="small muted">Platform fee edit par dobara nahi lagegi aur wapas bhi nahi hogi. ' +
-        "Approved workers ko mila paisa wapas nahi hoga.</div>" +
+        " · Currently held " + money(edit.calc.heldCents / 100) + "</div>" +
+        '<div class="small muted">The platform fee will not be charged again on edit and will not be refunded. ' +
+        "Money already paid to approved workers will not be returned.</div>" +
         (edit.pending > 0
-          ? '<div class="small muted">Pending/Needs Revise submissions hain, is liye reward abhi change nahi hoga — ' +
-            "pehle unhein approve/reject karo. Workers barha sakte ho.</div>" : "") +
+          ? '<div class="small muted">There are Pending/Needs Revise submissions, so the reward cannot be changed yet — ' +
+            "approve/reject them first. You can increase workers.</div>" : "") +
         '<div class="small muted">Current balance: ' + money((S.profile || {}).mainBalance) + "</div></div>"
       : admin
       ? '<div class="notice">Admin task — no hold, no platform fee. Reward approval par credit hoga.</div>'
@@ -2556,11 +2564,11 @@
         "</section>" +
         '<section class="sg-section">' + sgHead("Job Settings") +
           '<label class="field">Workers needed<span class="hint">1–10000' +
-            (edit ? ", kam az kam " + (edit.approved + edit.pending) + " (approved+pending)" : "") + '</span>' +
+            (edit ? ", at least " + (edit.approved + edit.pending) + " (approved+pending)" : "") + '</span>' +
             '<input type="number" data-draft="workerCount" min="' + (edit ? Math.max(1, edit.approved + edit.pending) : 1) +
             '" max="10000" step="1" inputmode="numeric" value="' + esc(d.workerCount) + '" /></label>' +
           '<label class="field">Workers will earn ($)<span class="hint">$0.10–$5.00 per worker' +
-            (edit && edit.pending > 0 ? " — pending/needs-revise submissions ki wajah se abhi locked" : "") + '</span>' +
+            (edit && edit.pending > 0 ? " — locked for now because of pending/needs-revise submissions" : "") + '</span>' +
             '<input type="number" data-draft="reward" min="0.10" max="5" step="0.01" inputmode="decimal" value="' + esc(d.reward) + '"' +
             (edit && edit.pending > 0 ? " disabled" : "") + ' /></label>' +
           '<label class="field">Max Pos/Freelancer<span class="hint">1–50</span>' +
@@ -2632,31 +2640,31 @@
     const d = S.draft;
     const admin = d.kind === "admin";
     const title = String(d.title || "").trim();
-    if (!title) throw new Error("Title likho.");
+    if (!title) throw new Error("Enter a title.");
     const workers = Number(d.workerCount);
     const maxW = 10000;
     if (!Number.isInteger(workers) || workers < 1 || workers > maxW)
-      throw new Error("Workers needed 1–" + maxW + " ke darmiyan rakho.");
+      throw new Error("Keep Workers needed between 1–" + maxW + ".");
     const maxPos = admin ? 1 : Number(d.maxPos);
     if (!admin && (!Number.isInteger(maxPos) || maxPos < 1 || maxPos > 50))
-      throw new Error("Max Pos/Freelancer 1–50 ke darmiyan rakho.");
+      throw new Error("Keep Max Pos/Freelancer between 1–50.");
     const autoDays = Number(d.autoApproveDays);
     if (!Number.isInteger(autoDays) || autoDays < 1 || autoDays > 7)
-      throw new Error("Auto-approve 1–7 days ke darmiyan rakho.");
+      throw new Error("Keep Auto-approve between 1–7 days.");
     const rewardCents = posterRewardCents(d.reward);
     const reward = admin ? round2(d.reward) : rewardCents / 100;
     if (admin && (!(reward >= 0) || reward > 55))
       throw new Error("Reward $0–$55 ke darmiyan rakho.");
     if (!admin && (!Number.isFinite(Number(d.reward)) ||
         rewardCents < POSTER_REWARD_MIN_CENTS || rewardCents > POSTER_REWARD_MAX_CENTS))
-      throw new Error("Workers will earn $0.10–$5.00 ke darmiyan rakho.");
+      throw new Error("Keep Workers will earn between $0.10–$5.00.");
     const steps = d.taskSteps.map((s) => String(s || "").trim()).filter(Boolean).slice(0, 10);
     const proofs = d.proofs.map((p, i) => ({
       label: String(p.label || "").trim() || ("Proof " + (i + 1)),
       type: p.type === "text" ? "text" : "screenshot",
       required: p.required !== false,
     }));
-    if (!proofs.length) throw new Error("Kam az kam ek required proof rakho.");
+    if (!proofs.length) throw new Error("Keep at least one required proof.");
     return {
       title, description: "", // Detail field removed; keep field empty for backward compat
       category: normalizeCategory(d.category),
@@ -2684,21 +2692,21 @@
           db.collection("tasks").doc(taskId).get(),
           db.collection("task_submissions").where("taskId", "==", taskId).get(),
         ]);
-        if (!taskSnap.exists) throw new Error("Job nahi mili.");
+        if (!taskSnap.exists) throw new Error("Job not found.");
         const before = taskSnap.data();
-        if (before.postedBy !== S.user.uid) throw new Error("Ye job tumhari nahi hai.");
+        if (before.postedBy !== S.user.uid) throw new Error("This job is not yours.");
         const pending = docsOf(subSnap).filter((s) => isOutstandingStatus(s.status)).length;
         const approved = Math.max(0, Math.floor(Number(before.approvedCount)) || 0);
         const oldWorkers = workerCount(before);
         if (!isLiveTask(before) || (oldWorkers > 0 && approved >= oldWorkers))
-          throw new Error("Band/finished task ka reward/workers edit nahi hota.");
+          throw new Error("The reward/workers of a closed/finished task cannot be edited.");
         const newRewardCents = posterRewardCents(f.reward);
         const oldRewardCents = posterRewardCents(before.reward);
         const moneyChanged = f.workerCount !== oldWorkers || newRewardCents !== oldRewardCents;
         const hasEscrow = typeof before.escrowHeld === "number" &&
           typeof before.commissionHold === "number";
         if (moneyChanged && !hasEscrow)
-          throw new Error("Is purani task ka escrow record nahi hai — reward/workers edit nahi ho sakta, title edit kar sakte ho.");
+          throw new Error("This old task has no escrow record — its reward/workers cannot be edited, but you can edit the title.");
         const expectEscrowCents = Math.round((Number(before.escrowHeld) || 0) * 100);
         const expectCommissionCents = Math.round((Number(before.commissionHold) || 0) * 100);
         let deltaCents = 0;
@@ -2707,10 +2715,10 @@
           const userRef = db.collection("users").doc(S.user.uid);
           const tSnap = await tx.get(taskRef);
           const uSnap = await tx.get(userRef);
-          if (!tSnap.exists) throw new Error("Job nahi mili.");
-          if (!uSnap.exists) throw new Error("Profile nahi mila.");
+          if (!tSnap.exists) throw new Error("Job not found.");
+          if (!uSnap.exists) throw new Error("Profile not found.");
           const t = tSnap.data();
-          if (t.postedBy !== S.user.uid) throw new Error("Ye job tumhari nahi hai.");
+          if (t.postedBy !== S.user.uid) throw new Error("This job is not yours.");
           const txApproved = Math.max(0, Math.floor(Number(t.approvedCount)) || 0);
           const txEscrowCents = Math.round((Number(t.escrowHeld) || 0) * 100);
           const txCommissionCents = Math.round((Number(t.commissionHold) || 0) * 100);
@@ -2718,7 +2726,7 @@
               txCommissionCents !== expectCommissionCents ||
               workerCount(t) !== oldWorkers || posterRewardCents(t.reward) !== oldRewardCents ||
               !isLiveTask(t))
-            throw new Error("Task abhi update ho gaya hai — page refresh karke dobara try karo.");
+            throw new Error("The task was just updated — refresh the page and try again.");
           const calc = editEscrowCalc(txApproved, txEscrowCents, txCommissionCents,
             f.workerCount, newRewardCents);
           deltaCents = moneyChanged ? calc.deltaCents : 0;
@@ -2741,17 +2749,17 @@
           }
           tx.update(taskRef, taskUpdate);
         });
-        toast("Task update ho gayi — " + editDeltaText(deltaCents) + ".");
+        toast("Task updated — " + editDeltaText(deltaCents) + ".");
         S.draft = null;
         await loadAll();
         openMyJobsSilent("poster");
       } else if (isTemplateMode()) {
         if (d.mode === "template-edit" && d.templateId) {
           await db.collection("job_templates").doc(d.templateId).update({ ...templateDoc(f, d.kind), updatedAt: TS() });
-          toast("Template save ho gaya.");
+          toast("Template saved.");
         } else {
           await db.collection("job_templates").add({ ...templateDoc(f, d.kind), createdAt: TS(), updatedAt: TS() });
-          toast("Template ban gaya.");
+          toast("Template created.");
         }
         S.templatesContext = d.kind;
         S.draft = null;
@@ -2787,7 +2795,7 @@
         await db.runTransaction(async (tx) => {
           const userRef = db.collection("users").doc(S.user.uid);
           const snap = await tx.get(userRef);
-          if (!snap.exists) throw new Error("Profile nahi mila.");
+          if (!snap.exists) throw new Error("Profile not found.");
           const data = snap.data();
           const posted = Number.isInteger(Number(data.posterTasksPosted)) && Number(data.posterTasksPosted) >= 0
             ? Number(data.posterTasksPosted) : (seedCount || 0);
@@ -2795,8 +2803,8 @@
           hold = posterHold(f.workerCount, chargedFee, f.reward);
           const balance = Number(data.mainBalance) || 0;
           if (balance < hold) {
-            throw new Error("Balance kam hai — is task ke liye " + money(hold) +
-              " hold chahiye, balance " + money(balance) + " hai. Pehle deposit karo.");
+            throw new Error("Low balance — this task needs a hold of " + money(hold) +
+              ", your balance is " + money(balance) + ". Please deposit first.");
           }
           tx.update(userRef, {
             mainBalance: round2(balance - hold),
@@ -2810,14 +2818,14 @@
           });
           if (tplRef) tx.set(tplRef, { ...templateDoc(f, "poster"), createdAt: TS(), updatedAt: TS() });
         });
-        toast("Task post ho gaya — " + money(hold) + " hold ho gaya" +
-          (chargedFee === 0 ? " (platform fee nahi lagi, pehle 10 tasks mein se hai)." : "."));
+        toast("Task posted — " + money(hold) + " held" +
+          (chargedFee === 0 ? " (no platform fee, it is one of the first 10 tasks)." : "."));
         S.draft = null;
         await loadAll();
         openMyJobsSilent("poster");
       }
     } catch (err) {
-      toast((err && err.message) || "Save nahi ho saka.");
+      toast((err && err.message) || "Could not save.");
     } finally {
       S.busy = false; render();
     }
@@ -2859,7 +2867,7 @@
     list = list.slice().sort((a, b) => S.jobSort === "updated"
       ? (tsValue(b.updatedAt) || tsValue(b.createdAt)) - (tsValue(a.updatedAt) || tsValue(a.createdAt))
       : byNewest(a, b));
-    if (!list.length) return '<div class="card empty">Koi job match nahi hui.</div>';
+    if (!list.length) return '<div class="card empty">No job matched.</div>';
     return list.map((t) => {
       const g = jobGroup(t);
       const total = workerCount(t);
@@ -2900,7 +2908,7 @@
         ["finished", "Finished", gc.finished], ["closed", "Closed early/Hidden", gc.closed],
       ], S.jobStatusFilter) +
       categoryChipsHtml("job-category", base, S.jobCategoryFilter) +
-      '<div class="row"><input type="search" id="job-search" placeholder="Job title search karo" value="' +
+      '<div class="row"><input type="search" id="job-search" placeholder="Search job title" value="' +
         esc(S.jobSearch) + '" style="flex:1" />' +
       '<select id="job-sort" style="width:auto"><option value="newest"' +
         (S.jobSort === "newest" ? " selected" : "") + '>Newest</option><option value="updated"' +
@@ -2922,7 +2930,7 @@
     await db.collection("job_templates").add({
       ...templateDoc(f, kind), createdAt: TS(), updatedAt: TS(),
     });
-    toast("Template save ho gaya.");
+    toast("Template saved.");
     await loadAll(); render();
   }
 
@@ -2931,7 +2939,7 @@
     if (!task || S.busy) return;
     const isPoster = task.postedBy === S.user.uid;
     const isAdminTask = !task.postedBy;
-    if (!isPoster && !(isAdminTask && isAdminUser())) return toast("Ye job tumhari nahi hai.");
+    if (!isPoster && !(isAdminTask && isAdminUser())) return toast("This job is not yours.");
     S.busy = true; render();
     try {
       const pendSnap = await db.collection("task_submissions").where("taskId", "==", taskId).get();
@@ -2940,14 +2948,14 @@
       await db.runTransaction(async (tx) => {
         const taskRef = db.collection("tasks").doc(taskId);
         const tSnap = await tx.get(taskRef);
-        if (!tSnap.exists) throw new Error("Job nahi mili.");
+        if (!tSnap.exists) throw new Error("Job not found.");
         const t = tSnap.data();
         if (isPoster) {
           refund = round2((Number(t.escrowHeld) || 0) + (Number(t.commissionHold) || 0));
           if (refund > 0) {
             const userRef = db.collection("users").doc(S.user.uid);
             const uSnap = await tx.get(userRef);
-            if (!uSnap.exists) throw new Error("Profile nahi mila.");
+            if (!uSnap.exists) throw new Error("Profile not found.");
             tx.update(userRef, { mainBalance: round2((Number(uSnap.data().mainBalance) || 0) + refund), updatedAt: TS() });
           }
         }
@@ -2961,25 +2969,25 @@
           batch.update(db.collection("task_submissions").doc(s.id), { status: "rejected", updatedAt: TS() });
           batch.set(db.collection("notifications").doc(), {
             uid: s.uid, title: "Task closed",
-            message: '"' + (task.title || "Task") + '" band ho gaya hai, is liye tumhari submission reject ho gayi.',
+            message: '"' + (task.title || "Task") + '" has closed, so your submission was rejected.',
             read: false, createdAt: TS(),
           });
         });
         await batch.commit();
       }
       toast(isDelete
-        ? "Job delete ho gayi" + (refund > 0 ? " — " + money(refund) + " refund ho gaya." : ".")
-        : "Job close ho gayi" + (refund > 0 ? " — " + money(refund) + " refund ho gaya." : "."));
+        ? "Job deleted" + (refund > 0 ? " — " + money(refund) + " refunded." : ".")
+        : "Job closed" + (refund > 0 ? " — " + money(refund) + " refunded." : "."));
       await loadAll();
     } catch (err) {
-      toast((err && err.message) || "Job update nahi ho saki.");
+      toast((err && err.message) || "Could not update the job.");
     } finally { S.busy = false; render(); }
   }
 
   function editJobSheetHtml() {
     const task = taskById(S.sheet.id) || {};
     return "<h2>Edit job</h2>" +
-      '<p class="muted small">Sirf title change hoga — time, reward aur escrow waisa hi rahega.</p>' +
+      '<p class="muted small">Only the title will change — time, reward and escrow will stay the same.</p>' +
       '<label class="field">Title<input type="text" id="edit-job-title" value="' + esc(task.title || "") + '" /></label>' +
       '<div class="row" style="margin-top:16px"><button class="btn ghost" data-action="close-sheet" style="flex:1">CANCEL</button>' +
       '<button class="btn" data-action="save-edit-job" data-id="' + esc(S.sheet.id) + '" style="flex:1" ' +
@@ -3005,7 +3013,7 @@
       reviseReasonHtml(s) + proofMediaHtml(s) +
       submissionReviewButtonsHtml("poster", "", s) + "</article>").join("");
     return '<section class="list">' + reviewChipsHtml("poster-review", list, S.posterReviewFilter, true) +
-      (cards || '<div class="card empty">Is filter mein koi submission nahi.</div>') + "</section>";
+      (cards || '<div class="card empty">No submissions in this filter.</div>') + "</section>";
   }
   async function posterDecide(id, decision, reason) {
     if (S.busy) return;
@@ -3014,15 +3022,15 @@
       const r = await apiPost("/api/poster-settle", { submissionId: id, decision, reason: reason || "" });
       if (decision === "revise") S.sheet = null;
       toast(decision === "revise"
-        ? "Needs Revise bhej diya — worker ko wajah ke saath notification gayi."
+        ? "Needs Revise sent — the worker was notified with the reason."
         : decision === "approve"
-        ? "Approved — worker ko " + money(r.workerReward) + " mila" +
+        ? "Approved — worker received " + money(r.workerReward) +
           (Number(r.commission) > 0 ? ", commission " + money(r.commission) : "") +
-          (r.taskClosed ? ". Task complete/close ho gaya." : ".")
-        : "Submission reject ho gayi — slot free ho gaya.");
+          (r.taskClosed ? ". The task is complete/closed." : ".")
+        : "Submission rejected — the slot is now free.");
       await loadAll();
     } catch (err) {
-      apiErrorToast(err, "Review nahi ho saka.");
+      apiErrorToast(err, "Could not complete the review.", true);
       if (err && err.status === 409) await loadAll();
     } finally { S.busy = false; render(); }
   }
@@ -3037,8 +3045,8 @@
       return (tsValue(b.updatedAt) || tsValue(b.createdAt)) - (tsValue(a.updatedAt) || tsValue(a.createdAt));
     });
     if (!list.length) {
-      return '<div class="card empty">Abhi koi template nahi hai — yahan "+ NEW TEMPLATE" se banao, ' +
-        'task post karte waqt "Also save this job as a template" tick karo, ya kisi job ke menu se "Save as Template" karo.</div>';
+      return '<div class="card empty">No templates yet — create one here with "+ NEW TEMPLATE", ' +
+        'tick "Also save this job as a template" when posting a task, or use "Save as Template" from a job menu.</div>';
     }
     return list.map((t) => {
       const kind = t.kind === "admin" ? "admin" : "poster";
@@ -3048,7 +3056,7 @@
         '<div class="row wrap" style="margin-top:6px"><span class="badge">' + categoryLabel(taskCategory(t)) + "</span>" +
         '<span class="small muted">' + (workerCount(t) || "—") + " workers · " + money(t.reward) + " each</span>" +
         '<span class="small muted">Updated ' + esc(fmtDate(t.updatedAt || t.createdAt)) + "</span></div>" +
-        (blocked ? '<p class="small muted">Admin template sirf admin use kar sakta hai.</p>' : "") +
+        (blocked ? '<p class="small muted">Only an admin can use an admin template.</p>' : "") +
         '<div class="job-actions">' +
           '<button class="btn small-btn" data-action="use-template" data-id="' + esc(t.id) + '"' + (blocked ? " disabled" : "") + ">Use template</button>" +
           '<button class="btn ghost small-btn" data-action="edit-template" data-id="' + esc(t.id) + '">Edit</button>' +
@@ -3060,7 +3068,7 @@
     return '<section class="list">' +
       '<button class="btn block" data-action="new-template">+ NEW TEMPLATE</button>' +
       '<div class="small muted">' + S.templates.length + (S.templates.length === 1 ? " template" : " templates") + "</div>" +
-      '<div class="row"><input type="search" id="template-search" placeholder="Template search karo" value="' +
+      '<div class="row"><input type="search" id="template-search" placeholder="Search templates" value="' +
         esc(S.templateSearch) + '" style="flex:1" />' +
       '<label class="small muted">Sort by <select id="template-sort" style="width:auto">' +
         '<option value="updated"' + (S.templateSort === "updated" ? " selected" : "") + ">Last updated</option>" +
@@ -3340,8 +3348,8 @@
         tx.update(ref, { mainBalance: newBalance, updatedAt: TS() });
       });
       await notifyUser(uid, "Balance updated",
-        "Admin ne tumhara balance " + (amount > 0 ? "+" : "") + money(amount) +
-        " adjust kiya. Naya balance " + money(newBalance) + "." + (note ? " Note: " + note : ""));
+        "The admin adjusted your balance by " + (amount > 0 ? "+" : "") + money(amount) +
+        ". New balance " + money(newBalance) + "." + (note ? " Note: " + note : ""));
       toast("Balance adjust ho gaya — naya balance " + money(newBalance) + ".");
       await loadAll();
     } catch (err) {
@@ -3356,8 +3364,8 @@
     try {
       await db.collection("users").doc(uid).update({ isEmployee: !u.isEmployee, updatedAt: TS() });
       await notifyUser(uid, u.isEmployee ? "Employee role removed" : "You are now an employee",
-        u.isEmployee ? "Tumhara employee role hata diya gaya hai."
-          : "Ab tum Admin tab mein review queues dekh sakte ho.");
+        u.isEmployee ? "Your employee role has been removed."
+          : "You can now see the review queues in the Admin tab.");
       toast(u.isEmployee ? "Employee role hata diya." : "Employee bana diya.");
       await loadAll();
     } catch (err) {
@@ -3488,7 +3496,7 @@
     const title = mode === "signup" ? "Sign up" : mode === "forgot" ? "Forgot password" : "Login";
     return '<div class="auth-wrap">' +
       '<div class="auth-logo"><div class="mark">🌱</div><h1>Go Earn Vehari</h1>' +
-      '<p class="muted small">Tasks karo, earn karo</p></div>' +
+      '<p class="muted small">Do tasks, earn money</p></div>' +
       '<section class="card"><h2>' + title + "</h2>" +
       (S.error ? '<div class="error">' + esc(S.error) + "</div>" : "") +
       (S.notice ? '<div class="notice">' + esc(S.notice) + "</div>" : "") +
@@ -3506,7 +3514,7 @@
           esc(refFromUrl()) + '" /></label>'
         : "") +
       '<button class="btn block" type="submit" ' + (S.busy ? "disabled" : "") + ">" +
-        (mode === "signup" ? "Sign up" : mode === "forgot" ? "Reset email bhejo" : "Login") + "</button>" +
+        (mode === "signup" ? "Sign up" : mode === "forgot" ? "Send reset email" : "Login") + "</button>" +
       "</form>" +
       '<div class="row spread" style="margin-top:14px">' +
         (mode !== "login" ? '<button class="link" data-action="auth-mode" data-mode="login">Login</button>' : "<span></span>") +
@@ -3623,7 +3631,7 @@
     }
     if (action === "refresh") {
       S.menuOpen = false; render();
-      await loadAll(); render(); toast("Refresh ho gaya.");
+      await loadAll(); render(); toast("Refreshed.");
       return;
     }
     if (action === "chip") {
@@ -3658,7 +3666,7 @@
       }
       const maxPos = Number(task.maxPos) || 1;
       if (positionsTaken(task.id) >= maxPos) {
-        toast("Is task par tumhari positions puri ho chuki hain (" + maxPos + ").");
+        toast("Your positions on this task are full (" + maxPos + ").");
         return;
       }
       S.sheet = { type: "proof", taskId: el.dataset.id };
@@ -3666,7 +3674,7 @@
     }
     if (action === "open-revise") {
       const task = S.tasks.find((t) => t.id === el.dataset.task);
-      if (!task) return toast("Task nahi mili — refresh karke dekho.");
+      if (!task) return toast("Task not found — refresh and check.");
       S.sheet = { type: "proof", taskId: task.id, submissionId: el.dataset.id };
       return render();
     }
@@ -3679,7 +3687,7 @@
     }
     if (action === "send-revise") {
       const reason = ((document.getElementById("revise-reason") || {}).value || "").trim();
-      if (!reason) return toast("Revise ki wajah likho — worker ko pata chale kya theek karna hai.");
+      if (!reason) return toast(S.sheet && S.sheet.source === "poster" ? "Write the revise reason — so the worker knows what to fix." : "Revise ki wajah likho — worker ko pata chale kya theek karna hai.");
       if (!S.sheet || S.sheet.type !== "revise-reason") return;
       if (S.sheet.source === "poster") return posterDecide(S.sheet.id, "revise", reason);
       return staffDecide(S.sheet.kind || "submission", S.sheet.id, "revise", reason);
@@ -3711,15 +3719,15 @@
       const link = location.origin + "/?ref=" + encodeURIComponent(p.referralCode || "");
       const text = action === "copy-code" ? (p.referralCode || "") : link;
       if (action === "share-link" && navigator.share) {
-        try { await navigator.share({ title: "Go Earn Vehari", text: "Mere referral link se join karo:", url: link }); }
+        try { await navigator.share({ title: "Go Earn Vehari", text: "Join using my referral link:", url: link }); }
         catch (err) { /* user cancelled */ }
         return;
       }
       try {
         await navigator.clipboard.writeText(text);
-        toast(action === "copy-code" ? "Referral code copy ho gaya." : "Referral link copy ho gaya.");
+        toast(action === "copy-code" ? "Referral code copied." : "Referral link copied.");
       } catch (err) {
-        toast("Copy nahi ho saka — manually copy karo.");
+        toast("Could not copy — please copy it manually.");
       }
       return;
     }
@@ -3859,14 +3867,14 @@
     }
     if (action === "save-edit-job") {
       const title = ((document.getElementById("edit-job-title") || {}).value || "").trim();
-      if (!title) return toast("Title likho.");
+      if (!title) return toast("Enter a title.");
       if (S.busy) return;
       S.busy = true; render();
       try {
         await db.collection("tasks").doc(el.dataset.id).update({ title, updatedAt: TS() });
-        S.sheet = null; toast("Job update ho gayi.");
+        S.sheet = null; toast("Job updated.");
         await loadAll();
-      } catch (err) { toast((err && err.message) || "Job update nahi ho saki."); }
+      } catch (err) { toast((err && err.message) || "Could not update the job."); }
       finally { S.busy = false; render(); }
       return;
     }
@@ -3879,11 +3887,11 @@
         type: "confirm",
         title: isDelete ? "Delete job?" : "Close job early?",
         message: '"' + (task.title || "Task") + '" ' +
-          (isDelete ? "delete ho jayegi." : "band ho jayegi.") +
-          " Pending/Needs Revise submissions reject ho jayengi aur workers ko notification jayegi." +
-          (refund > 0 ? " Bacha hua escrow " + money(refund) + " tumhein refund ho jayega" +
+          (isDelete ? "will be deleted." : "will be closed.") +
+          " Pending/Needs Revise submissions will be rejected and the workers will be notified." +
+          (refund > 0 ? " The remaining escrow, " + money(refund) + ", will be refunded to you" +
             (Number(task.platformFee) > 0 || task.platformFee == null
-              ? " (platform fee wapas nahi)." : ".") : ""),
+              ? " (platform fee is not refunded)." : ".") : ""),
         confirmLabel: isDelete ? "Delete" : "Close early",
         confirmAction: isDelete ? "delete" : "close", id: el.dataset.id,
       };
@@ -3900,7 +3908,7 @@
       if (!task || S.busy) return;
       S.busy = true; render();
       try { await saveTemplateFromJob(task, el.dataset.kind === "admin" ? "admin" : "poster"); }
-      catch (err) { toast((err && err.message) || "Template save nahi ho saka."); }
+      catch (err) { toast((err && err.message) || "Could not save the template."); }
       finally { S.busy = false; render(); }
       return;
     }
@@ -3915,7 +3923,7 @@
       if (!tpl) return;
       const kind = tpl.kind === "admin" ? "admin" : "poster";
       if (action === "use-template") {
-        if (kind === "admin" && !isAdminUser()) return toast("Admin template sirf admin use kar sakta hai.");
+        if (kind === "admin" && !isAdminUser()) return toast("Only an admin can use an admin template.");
         if (kind === "admin") S.tab = "admin";
         return openPostForm("use-template", kind, tpl);
       }
@@ -3925,7 +3933,7 @@
       const tpl = S.templates.find((t) => t.id === el.dataset.id) || {};
       S.sheet = {
         type: "confirm", title: "Delete template?",
-        message: '"' + (tpl.title || "Template") + '" delete ho jayega.',
+        message: '"' + (tpl.title || "Template") + '" will be deleted.',
         confirmLabel: "Delete", confirmAction: "delete-template", id: el.dataset.id,
       };
       return render();
@@ -3964,9 +3972,9 @@
         S.busy = true; render();
         try {
           await db.collection("job_templates").doc(sheet.id).delete();
-          toast("Template delete ho gaya.");
+          toast("Template deleted.");
           await loadAll();
-        } catch (err) { toast((err && err.message) || "Template delete nahi ho saka."); }
+        } catch (err) { toast((err && err.message) || "Could not delete the template."); }
         finally { S.busy = false; render(); }
         return;
       }
@@ -4041,9 +4049,9 @@
       const preview = document.getElementById("claim-preview");
       if (preview && shop) {
         preview.textContent = amount > 0
-          ? "Cashback milega: " + money2(storeCashback(amount, shop.cashbackPct)) +
-            " (" + shop.cashbackPct + "%, admin approval ke baad)."
-          : "Cashback: order amount ka " + shop.cashbackPct + "% milega (admin approval ke baad).";
+          ? "Cashback you will get: " + money2(storeCashback(amount, shop.cashbackPct)) +
+            " (" + shop.cashbackPct + "%, after admin approval)."
+          : "Cashback: you will get " + shop.cashbackPct + "% of the order amount (after admin approval).";
       }
       return;
     }
@@ -4066,7 +4074,7 @@
           if (total) total.textContent = editDeltaText(edit.deltaCents);
           if (breakdown) breakdown.textContent = "Approved " + edit.approved +
             " · Pending " + edit.pending + " · Remaining slots " + edit.calc.remaining +
-            " · Abhi held " + money(edit.calc.heldCents / 100);
+            " · Currently held " + money(edit.calc.heldCents / 100);
         } else {
           const fee = posterFee();
           if (total) total.textContent = money(posterHold(workers, fee, S.draft.reward));
