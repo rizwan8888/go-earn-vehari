@@ -1739,6 +1739,128 @@ app.get("/api/poster-profile", async (req, res) => {
   }
 });
 
+// Level rules (own profile page, SproutGigs-style): based on Satisfied
+// tasks as freelancer / Tasks Paid as buyer-poster. Transparent and
+// shown on the profile page with a next-level hint.
+const PROFILE_LEVEL_THRESHOLDS = [0, 10, 50, 200, 1000, 5000];
+const PROFILE_LEVEL_NAMES = ["starter", "starter", "starter", "pro", "expert", "master"];
+function profileLevel(count) {
+  const n = Math.max(0, Math.floor(Number(count) || 0));
+  let level = 0;
+  PROFILE_LEVEL_THRESHOLDS.forEach((t, i) => { if (n >= t) level = i; });
+  const nextAt = level + 1 < PROFILE_LEVEL_THRESHOLDS.length
+    ? PROFILE_LEVEL_THRESHOLDS[level + 1] : null;
+  return {
+    level,
+    label: "LEVEL " + level + " < " + PROFILE_LEVEL_NAMES[level] + " >",
+    nextAt,
+    remaining: nextAt == null ? 0 : Math.max(0, nextAt - n),
+  };
+}
+
+// GET /api/my-profile — own profile page stats only. The uid always
+// comes from the caller's ID token (never a query param), so nobody
+// can read another member's profile, email or balance here. Referral
+// code is deliberately not returned (it lives on the Team page only).
+app.get("/api/my-profile", async (req, res) => {
+  const ctx = requireAdmin(res, "Profile");
+  if (!ctx) return;
+  const { admin, db } = ctx;
+  const uid = await authenticate(req, res, admin);
+  if (!uid) return;
+  try {
+    const userSnap = await db.collection("users").doc(uid).get();
+    const user = userSnap.exists ? (userSnap.data() || {}) : {};
+
+    // Freelancer side: submissions I made as a worker.
+    const mySubsSnap = await db.collection("task_submissions")
+      .where("uid", "==", uid).limit(5000).get();
+    const freelancer = {
+      tasksDone: 0, satisfied: 0, notSatisfied: 0, pendingRating: 0,
+      needsRevise: 0, earned: 0,
+    };
+    mySubsSnap.docs.forEach((d) => {
+      const s = d.data() || {};
+      const status = String(s.status || "").toLowerCase();
+      freelancer.tasksDone++;
+      if (status === "approved") {
+        freelancer.satisfied++;
+        freelancer.earned = round2(freelancer.earned + num(s.reward, 0));
+      } else if (status === "rejected") freelancer.notSatisfied++;
+      else if (status === "revise") freelancer.needsRevise++;
+      else freelancer.pendingRating++;
+    });
+    freelancer.earnedPerTask = freelancer.satisfied
+      ? round2(freelancer.earned / freelancer.satisfied) : 0;
+    freelancer.level = profileLevel(freelancer.satisfied);
+
+    // Buyer/poster side: tasks I posted as poster, as admin, or as an
+    // employee from an admin template (deduped by task id).
+    const taskQueries = ["postedBy", "createdByAdmin", "postedByEmployeeUid"]
+      .map((field) => db.collection("tasks").where(field, "==", uid).limit(1000).get());
+    const taskSnaps = await Promise.all(taskQueries);
+    const myTasks = new Map();
+    taskSnaps.forEach((snap) => snap.docs.forEach((d) => myTasks.set(d.id, d.data() || {})));
+    const buyer = {
+      jobsStarted: myTasks.size, tasksPaid: 0, totalPaid: 0,
+      jobsFinished: 0, satisfied: 0, notSatisfied: 0,
+    };
+    myTasks.forEach((t) => {
+      const status = String(t.status || "").toLowerCase();
+      if (["finished", "completed", "closed"].includes(status)) buyer.jobsFinished++;
+    });
+    // Submissions on my tasks: posterUid match (poster tasks) plus
+    // taskId chunks (admin/employee tasks carry posterUid "").
+    const taskIds = Array.from(myTasks.keys());
+    const subQueries = [
+      db.collection("task_submissions").where("posterUid", "==", uid).limit(5000).get(),
+    ];
+    for (let i = 0; i < taskIds.length; i += 30) {
+      subQueries.push(db.collection("task_submissions")
+        .where("taskId", "in", taskIds.slice(i, i + 30)).limit(5000).get());
+    }
+    const subSnaps = await Promise.all(subQueries);
+    const seenSubs = new Set();
+    subSnaps.forEach((snap) => snap.docs.forEach((d) => {
+      if (seenSubs.has(d.id)) return;
+      seenSubs.add(d.id);
+      const s = d.data() || {};
+      // Only count submissions that belong to my tasks (posterUid match
+      // alone could include a stale record for a deleted task).
+      if (s.taskId && taskIds.length && !myTasks.has(s.taskId) &&
+          String(s.posterUid || "") !== uid) return;
+      const status = String(s.status || "").toLowerCase();
+      if (status === "approved") {
+        buyer.satisfied++;
+        buyer.tasksPaid++;
+        const task = myTasks.get(s.taskId) || {};
+        buyer.totalPaid = round2(buyer.totalPaid + num(s.reward, num(task.reward, 0)));
+      } else if (status === "rejected") buyer.notSatisfied++;
+    }));
+    const reviewed = buyer.satisfied + buyer.notSatisfied;
+    buyer.avgPayment = buyer.tasksPaid ? round2(buyer.totalPaid / buyer.tasksPaid) : 0;
+    buyer.satisfiedPct = reviewed
+      ? Math.round((buyer.satisfied / reviewed) * 10000) / 100 : null;
+    buyer.level = profileLevel(buyer.tasksPaid);
+
+    return res.json({
+      ok: true,
+      profile: {
+        name: isNonEmptyString(user.name) ? user.name.trim().slice(0, 80) : "",
+        email: isNonEmptyString(user.email) ? user.email.trim() : "",
+        memberSince: tsMillis(user.createdAt) || null,
+        isAdmin: user.isAdmin === true,
+        isEmployee: user.isEmployee === true,
+        upgraded: user.upgradeStatus === true,
+        freelancer,
+        buyer,
+      },
+    });
+  } catch (err) {
+    return sendApiError(res, err, "my profile");
+  }
+});
+
 // GET /api/store/catalog — active products + shops for signed-in users.
 app.get("/api/store/catalog", async (req, res) => {
   const ctx = requireAdmin(res, "Store");

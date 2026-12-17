@@ -549,3 +549,23 @@ se deta hai (VPS par default 3000).
   Templates list) English dikhayenge kyunke wohi code poster pages par
   bhi chalta hai; admin-only strings Roman Urdu hi hain.
 - Purana data (task titles/steps, purani notifications) change nahi hua.
+
+## Own profile page (2026-12-17)
+
+- 3-dot menu mein **👤 Profile** — sirf apna profile page
+  (SproutGigs-style), doosre users ke public profile nahi.
+- Page par: naam, apni email, Member Since, badges (★ Upgraded /
+  Admin / Employee), **Freelancer Performance** (Tasks Done,
+  Satisfied, Not Satisfied, Pending Rating, Earned, Earned/Task,
+  Freelancer Level) aur **Buyer Performance** (Jobs Started,
+  Tasks Paid, Avg. Payment, Jobs Finished, Tasks Satisfied %,
+  Buyer Level). Referral code profile par nahi hai — woh sirf
+  Team page par rehta hai.
+- **Level rules:** Level 0 starter; Level 1 ≥10, Level 2 ≥50,
+  Level 3 ≥200, Level 4 ≥1000, Level 5 ≥5000 — Freelancer Level
+  Satisfied tasks par, Buyer Level Tasks Paid par. Page par
+  next level ka hint bhi dikhta hai.
+- Data server endpoint `GET /api/my-profile` se aata hai
+  (ID-token verified, uid hamesha token se — query param se nahi,
+  is liye koi doosre ka profile/email/balance nahi dekh sakta).
+  Money/logic change nahi hui.

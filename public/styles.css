@@ -355,3 +355,15 @@ a.btn { display: inline-block; text-decoration: none; }
 .poster-item { min-width: 0; }
 .poster-label { font-size: 13px; font-weight: 700; color: var(--muted); margin-bottom: 3px; }
 .poster-value { font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
+
+/* Own profile page (SproutGigs-style performance cards) */
+.profile-head { text-align: center; }
+.profile-head .row { justify-content: center; }
+.profile-name { font-size: 22px; font-weight: 800; overflow-wrap: anywhere; }
+.profile-row { padding: 7px 0; border-bottom: 1px solid var(--border); font-size: 15px; }
+.profile-row:last-of-type { border-bottom: 0; }
+.profile-head .profile-row { margin-top: 10px; text-align: left; }
+.profile-value { font-weight: 600; }
+.profile-strong { color: var(--green); font-weight: 800; }
+.level-badge { background: #dcfce7; color: #166534; white-space: nowrap; }
+html[data-theme="dark"] .level-badge { background: #052e16; color: #86efac; }

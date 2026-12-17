@@ -90,6 +90,7 @@
     adminSection: "review", // review|post|jobs|templates|proofs|referral-list|users|settings|announcement
     employeeSection: "review", // review|templates|referral-list (employee: review queues + admin templates read-only + referral list view)
     referralList: { loaded: false, error: "", items: [] },
+    myProfile: { loaded: false, loading: false, error: "", data: null },
     adminTemplates: { loaded: false, error: "", list: [] },
     staff: { submissions: [], deposits: [], withdraws: [], users: [] },
     staffLoaded: false,
@@ -2299,8 +2300,97 @@
     return '<div class="row subpage-head"><button class="btn ghost small-btn" data-action="page-back">← Back</button>' +
       "<h2>" + esc(title) + "</h2></div>";
   }
+  // Own profile page (SproutGigs-style). Stats come from
+  // GET /api/my-profile (own uid only). No referral code here —
+  // that stays on the Team page only.
+  async function loadMyProfile() {
+    if (S.myProfile.loading) return;
+    S.myProfile.loading = true;
+    try {
+      const data = await apiGet("/api/my-profile");
+      S.myProfile = { loaded: true, loading: false, error: "", data: data.profile || null };
+    } catch (err) {
+      S.myProfile = {
+        loaded: true, loading: false, data: null,
+        error: err && err.status === 503
+          ? "Profile stats are not available yet — they will work after the service account is set on the server."
+          : "Could not load profile stats. Please refresh and try again.",
+      };
+    }
+    if (S.page && S.page.name === "profile") render();
+  }
+  const profileMoney = (n) => "$" + (Number(n) || 0).toFixed(2);
+  const profileRow = (label, value, strong) =>
+    '<div class="row spread profile-row"><span>' + esc(label) + "</span>" +
+    '<span class="profile-value' + (strong ? " profile-strong" : "") + '">' +
+    esc(value) + "</span></div>";
+  const levelHint = (level, unit) => {
+    if (!level) return "";
+    if (level.nextAt == null) return "Highest level reached.";
+    return level.remaining + " more " + unit + " to Level " + (level.level + 1) + ".";
+  };
+  function profileView() {
+    const p = S.profile || {};
+    const d = S.myProfile.data;
+    if (!S.myProfile.loaded && !S.myProfile.loading) loadMyProfile();
+    const name = (d && d.name) || p.name || "Member";
+    const email = (d && d.email) || p.email || (S.user && S.user.email) || "";
+    const memberMs = (d && d.memberSince) || tsValue(p.createdAt);
+    const memberText = memberMs
+      ? new Date(memberMs).toLocaleDateString("en-GB", { month: "long", year: "numeric" }) +
+        " (" + memberSinceText(memberMs) + ")"
+      : "—";
+    const badges =
+      ((d ? d.upgraded : p.upgradeStatus) ? '<span class="badge upgraded">★ Upgraded</span>' : "") +
+      ((d ? d.isAdmin : p.isAdmin) ? '<span class="badge">Admin</span>' : "") +
+      ((d ? d.isEmployee : p.isEmployee) ? '<span class="badge">Employee</span>' : "");
+    let html = '<section class="card profile-head">' +
+      '<div class="profile-name">' + esc(name) + "</div>" +
+      (email ? '<div class="muted small">' + esc(email) + "</div>" : "") +
+      '<div class="row wrap" style="margin-top:8px">' + badges + "</div>" +
+      profileRow("Member Since", memberText) +
+      "</section>";
+    if (S.myProfile.loading || !S.myProfile.loaded) {
+      return html + '<section class="card"><p class="muted">Loading your performance…</p></section>';
+    }
+    if (S.myProfile.error || !d) {
+      return html + '<section class="card"><p class="muted">' +
+        esc(S.myProfile.error || "Could not load profile stats.") + "</p>" +
+        '<button class="btn ghost" data-action="profile-reload">Try again</button></section>';
+    }
+    const f = d.freelancer || {};
+    const b = d.buyer || {};
+    html += '<section class="card"><h2>Freelancer Performance</h2>' +
+      profileRow("Tasks Done", f.tasksDone || 0) +
+      profileRow("Satisfied", f.satisfied || 0, true) +
+      profileRow("Not Satisfied", f.notSatisfied || 0) +
+      profileRow("Pending Rating", f.pendingRating || 0) +
+      ((f.needsRevise || 0) ? profileRow("Needs Revise", f.needsRevise) : "") +
+      profileRow("Earned", profileMoney(f.earned), true) +
+      profileRow("Earned/Task", profileMoney(f.earnedPerTask)) +
+      '<div class="row spread profile-row"><span>Freelancer Level</span>' +
+        '<span class="badge level-badge">' + esc((f.level && f.level.label) || "LEVEL 0 < starter >") + "</span></div>" +
+      '<p class="muted small">' + esc(levelHint(f.level, "Satisfied tasks")) + "</p>" +
+      "</section>";
+    html += '<section class="card"><h2>Buyer Performance</h2>' +
+      profileRow("Jobs Started", b.jobsStarted || 0) +
+      profileRow("Tasks Paid", b.tasksPaid || 0, true) +
+      profileRow("Avg. Payment", profileMoney(b.avgPayment)) +
+      profileRow("Jobs Finished", b.jobsFinished || 0) +
+      profileRow("Tasks Satisfied",
+        b.satisfiedPct == null ? "—" : Number(b.satisfiedPct).toFixed(2) + "%", true) +
+      '<div class="row spread profile-row"><span>Buyer Level</span>' +
+        '<span class="badge level-badge">' + esc((b.level && b.level.label) || "LEVEL 0 < starter >") + "</span></div>" +
+      '<p class="muted small">' + esc(levelHint(b.level, "Tasks Paid")) + "</p>" +
+      "</section>";
+    html += '<p class="muted small">Levels: Level 1 at 10, Level 2 at 50, ' +
+      "Level 3 at 200, Level 4 at 1000, Level 5 at 5000 — Satisfied tasks " +
+      "for Freelancer Level, Tasks Paid for Buyer Level.</p>";
+    return html;
+  }
   function pageView() {
     const name = S.page && S.page.name;
+    if (name === "profile") return pageHeadHtml("Profile") + profileView();
     if (name === "post-form") return pageHeadHtml(formTitle()) + postFormHtml();
     if (name === "my-jobs") return pageHeadHtml(S.jobsKind === "admin" ? "My Jobs (Admin)" : "My Jobs") + jobsHtml(S.jobsKind);
     if (name === "templates") return pageHeadHtml("My Job Templates") + templatesHtml();
@@ -3515,6 +3605,7 @@
         visibleTabs().map(([id, ico, label]) =>
           '<button data-action="go" data-tab="' + id + '">' + ico + " " + label + "</button>").join("") +
         '<div class="sep"></div>' +
+        '<button data-action="open-profile">👤 Profile</button>' +
         '<button data-action="menu-upgrade">★ Upgrade' +
           (p.upgradeStatus ? '<span class="tick">✓</span>' : "") + "</button>" +
         '<button data-action="refresh">↻ Refresh</button>' +
@@ -3724,6 +3815,14 @@
     if (action === "usdt-verify-deposit") return usdtVerifyDeposit();
     // ---- Phase 2 actions ----
     if (action === "page-back") { S.page = null; return render(); }
+    if (action === "open-profile") {
+      S.page = { name: "profile" }; S.menuOpen = false; render();
+      await loadMyProfile(); return render();
+    }
+    if (action === "profile-reload") {
+      S.myProfile.loaded = false; render();
+      await loadMyProfile(); return render();
+    }
     if (action === "open-store") {
       S.page = { name: "store" }; S.menuOpen = false; render();
       await loadStore(); return render();
