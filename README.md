@@ -41,7 +41,7 @@ Shuru: 2026-12-09, Rizwan ke kehne par ("Standalone version banao").
 - Project skeleton: Express server, static frontend shell, .env.example, Dockerfile, README
 - Firebase Auth: Email/Password sign up + login, forgot password (Google sign-in baad mein, domain authorize karna hoga)
 - Sign-up par users document + referral code generate, ?ref= code prefill, referral record server se (fbRecordReferral jaisa endpoint)
-- Home: balance card, stats (Tasks done / Pending / Referrals — Referrals tap se Team), Upgrade card, Today's tasks, Notifications
+- Home: balance card (★ Upgraded badge upgraded par), stats (Tasks done / Pending / Referrals — Referrals tap se Team), Today's tasks, Notifications (Upgrade card Home/Wallet par nahi hai — upgrade 3-dot menu se hota hai)
 - Tasks: list, category filter chips (All / Sign Up / App Install / Cashback / Social Media / Other, counts), task card (reward, workers/slots, category badge, steps), proof submit sheet (screenshot upload + text proof, proof requirements ke mutabiq), My submissions status filter (All/Pending/Approved/Rejected)
 - Wallet: balance, manual deposit request (Easypaisa/Binance USDT + screenshot/reference), withdrawal request (upgrade gate + popup), upgrade $1 from balance, deposit/withdraw history
 - Team: referral code + link share/copy, My referrals list (upgrade filter + search, email pura dikhe)
@@ -82,9 +82,10 @@ Banaya gaya:
 - Auth: Email/Password sign up + login + forgot password. Sign-up par users
   document (referralCode generate, `?ref=` prefill, mainBalance 0,
   upgradeStatus false) aur referral code ho to server record-referral call.
-- Home: balance card, stats (Tasks done / Pending / Referrals — Referrals tap
-  se Team), Upgrade card (★ Upgraded + records, warna upgrade button),
-  Today's tasks, Notifications (apni wali tap par read).
+- Home: balance card (★ Upgraded badge upgraded par), stats (Tasks done /
+  Pending / Referrals — Referrals tap se Team), Today's tasks,
+  Notifications (apni wali tap par read). Upgrade card Home/Wallet par
+  nahi hai — upgrade 3-dot menu ★ Upgrade se hota hai (green ✓ upgraded par).
 - Tasks: live list, category chips All/Sign Up/App Install/Cashback/Social Media/Other counts ke saath
   (missing category = Other), task card (reward, workers/slots, category
   badge, numbered steps, apni positions x/y), proof sheet (screenshot

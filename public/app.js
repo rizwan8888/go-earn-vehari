@@ -538,27 +538,6 @@
       "</article>";
   }
 
-  function upgradeCardHtml() {
-    const p = S.profile || {};
-    if (p.upgradeStatus) {
-      const records = S.upgrades.map((u) =>
-        '<div class="row spread" style="padding:8px 0;border-top:1px solid var(--border)">' +
-          "<span>" + money(u.amount) + " · " + esc(u.method || "") +
-          '<div class="small muted">' + esc(fmtDate(u.createdAt)) + "</div></span>" +
-          statusPill(u.status || "approved") +
-        "</div>").join("");
-      return '<section class="card"><div class="row spread"><h2>Upgrade Account</h2>' +
-        '<span class="badge upgraded">★ Upgraded</span></div>' +
-        '<p class="muted small">Your account is upgraded — benefit: <strong>Higher-reward tasks</strong></p>' +
-        records + "</section>";
-    }
-    return '<section class="card"><h2>Upgrade Account</h2>' +
-      '<p class="muted small">Upgrade fee ' + money(S.settings.upgradeFee) +
-      " will be deducted from your main balance. An upgraded account can withdraw.</p>" +
-      '<button class="btn block" data-action="upgrade" ' + (S.busy ? "disabled" : "") +
-      ">Upgrade — " + money(S.settings.upgradeFee) + "</button></section>";
-  }
-
   function homeView() {
     const p = S.profile || {};
     const done = S.mySubmissions.filter((s) => String(s.status).toLowerCase() === "approved").length;
@@ -585,7 +564,6 @@
         '<div class="card stat"><button type="button" data-action="go" data-tab="team">' +
           '<div class="num">' + signupReferrals().length + '</div><div class="lbl">Referrals</div></button></div>' +
       "</section>" +
-      upgradeCardHtml() +
       storeEntryCardHtml() +
       adsenseHtml() +
       '<section><div class="row spread"><h2 style="margin:0">Today\'s tasks</h2>' +
@@ -1499,7 +1477,6 @@
       storeEntryCardHtml() +
       autoDepositHtml() +
       usdtDepositHtml() +
-      upgradeCardHtml() +
       '<section><h2 style="margin:0 0 10px">Deposit &amp; Withdraw History</h2>' +
         '<div class="list">' + historyHtml() + "</div></section>"
     );
