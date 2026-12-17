@@ -177,6 +177,19 @@ Banaya gaya:
   ko notification jati hai. Settings/Users/Store/free-form posting
   employee ko nahi milta. Home par Employee badge. Approvals server
   staff-review se.
+- **Referral list screenshots:** Admin tab mein "Referral list" section
+  Admin aur Employee dono ko dikhta hai. Third-party app (maslan HiFami)
+  ki referral list ka koi public API nahi, is liye Admin roz us list ka
+  screenshot upload karta hai (optional title, maslan "HiFami 17 Dec";
+  screenshot client par auto-compress hokar data URL banta hai, proof
+  screenshots wala hi tareeqa), Employee sirf dekh sakta hai (tap par
+  bara), upload/delete employee ko nahi milta. Admin sirf apna upload
+  kiya screenshot delete kar sakta hai. Data server-only collection
+  `referral_list_screenshots` mein hai (`GET /api/referral-list`,
+  `POST /api/referral-list/upload`, `POST /api/referral-list/delete`;
+  ID token + server par admin/employee check, aam user ko 403), is liye
+  Firestore Rules republish nahi chahiye. Third-party password kabhi
+  share nahi hota.
 - **My Job Templates:** "+ NEW TEMPLATE", count, Sort by/Last updated,
   search, khaali honay par samjhane wala message; Use template (form
   pre-fill), Edit, Delete; poster templates poster rules, admin templates

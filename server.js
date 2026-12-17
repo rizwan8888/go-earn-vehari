@@ -34,6 +34,7 @@ const PORT = process.env.PORT || 3000;
 app.disable("x-powered-by");
 app.use("/api/store/claim", express.json({ limit: "1.2mb" })); // claim screenshot data URL
 app.use("/api/resubmit-proof", express.json({ limit: "1.2mb" })); // revised proof screenshot data URL
+app.use("/api/referral-list/upload", express.json({ limit: "1.2mb" })); // referral list screenshot data URL
 app.use(express.json({ limit: "64kb" }));
 // Malformed JSON body -> 400 JSON (never Express's default HTML error page).
 app.use((err, req, res, next) => {
@@ -1420,6 +1421,121 @@ async function flushPushQueue(admin, db, pushQueue) {
     await sendPushToUser(admin, db, item.uid, item.title, item.message);
   }
 }
+
+// ---------------------------------------------------------------------------
+// Referral list screenshots (Admin uploads, Employee views)
+//
+// Third-party apps (e.g. HiFami) have no public API for their referral
+// list, so the admin uploads a screenshot of that list daily and the
+// employee checks task-proof usernames against it inside the app —
+// nobody shares a third-party password. Screenshots are compressed
+// client-side to a JPEG data URL (same fileToDataUrl pattern as proof
+// screenshots, <950k chars so the doc fits Firestore limits) and live
+// in the server-only referral_list_screenshots collection, accessed
+// via firebase-admin only, so no Firestore Rules republish is needed
+// and regular users can never read them. Admin: upload + delete own
+// uploads. Employee: view only. Everyone else: 403.
+// ---------------------------------------------------------------------------
+
+async function requireStaff(db, uid) {
+  const snap = await db.collection("users").doc(uid).get();
+  const user = snap.exists ? snap.data() : null;
+  if (!user || (user.isAdmin !== true && user.isEmployee !== true)) {
+    throw new ApiError(403, "Ye page sirf admin/employee ke liye hai.", "staff-only");
+  }
+  return user;
+}
+function referralListDocOut(doc, uid) {
+  const d = doc.data() || {};
+  return {
+    id: doc.id,
+    title: typeof d.title === "string" ? d.title : "",
+    imageUrl: typeof d.imageUrl === "string" ? d.imageUrl : "",
+    createdAt: tsMillis(d.createdAt) || null,
+    canDelete: d.uploadedBy === uid,
+  };
+}
+
+// GET /api/referral-list — newest 30 screenshots, admin/employee only.
+app.get("/api/referral-list", async (req, res) => {
+  const ctx = requireAdmin(res, "Referral list");
+  if (!ctx) return;
+  const { admin, db } = ctx;
+  const uid = await authenticate(req, res, admin);
+  if (!uid) return;
+  try {
+    await requireStaff(db, uid);
+    const snap = await db.collection("referral_list_screenshots")
+      .orderBy("createdAt", "desc").limit(30).get();
+    return res.json({ ok: true, items: snap.docs.map((d) => referralListDocOut(d, uid)) });
+  } catch (err) {
+    return sendApiError(res, err, "referral list");
+  }
+});
+
+// POST /api/referral-list/upload — admin only. Body: { title?, imageUrl }
+// imageUrl is the compressed screenshot data URL from the client.
+app.post("/api/referral-list/upload", async (req, res) => {
+  const ctx = requireAdmin(res, "Referral list");
+  if (!ctx) return;
+  const { admin, db } = ctx;
+  const uid = await authenticate(req, res, admin);
+  if (!uid) return;
+  try {
+    const caller = await requireStaff(db, uid);
+    if (caller.isAdmin !== true) {
+      throw new ApiError(403, "Sirf admin screenshot upload kar sakta hai.", "admin-only");
+    }
+    const title = cleanText(req.body && req.body.title, 120);
+    const imageUrl = typeof (req.body && req.body.imageUrl) === "string"
+      ? req.body.imageUrl.trim() : "";
+    if (!/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(imageUrl)) {
+      throw new ApiError(400, "Screenshot image choose karo.");
+    }
+    if (imageUrl.length > 950000) {
+      throw new ApiError(400, "Screenshot bohat bara hai — chhoti image try karo.");
+    }
+    const ref = db.collection("referral_list_screenshots").doc();
+    await ref.set({
+      title,
+      imageUrl,
+      uploadedBy: uid,
+      createdAt: serverTimestamp(admin),
+    });
+    const saved = await ref.get();
+    return res.json({ ok: true, item: referralListDocOut(saved, uid) });
+  } catch (err) {
+    return sendApiError(res, err, "referral list upload");
+  }
+});
+
+// POST /api/referral-list/delete — admin only, own uploads only.
+// Body: { id }
+app.post("/api/referral-list/delete", async (req, res) => {
+  const ctx = requireAdmin(res, "Referral list");
+  if (!ctx) return;
+  const { admin, db } = ctx;
+  const uid = await authenticate(req, res, admin);
+  if (!uid) return;
+  try {
+    const caller = await requireStaff(db, uid);
+    if (caller.isAdmin !== true) {
+      throw new ApiError(403, "Sirf admin screenshot delete kar sakta hai.", "admin-only");
+    }
+    const id = cleanText(req.body && req.body.id, 200);
+    if (!id) throw new ApiError(400, "Screenshot choose karo.");
+    const ref = db.collection("referral_list_screenshots").doc(id);
+    const snap = await ref.get();
+    if (!snap.exists) throw new ApiError(404, "Screenshot nahi mila.");
+    if ((snap.data() || {}).uploadedBy !== uid) {
+      throw new ApiError(403, "Sirf apna upload kiya screenshot delete kar sakte ho.", "not-owner");
+    }
+    await ref.delete();
+    return res.json({ ok: true });
+  } catch (err) {
+    return sendApiError(res, err, "referral list delete");
+  }
+});
 
 // ---------------------------------------------------------------------------
 // Store + cashback (in-app products + external shops)

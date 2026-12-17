@@ -87,8 +87,9 @@
     jobCategoryFilter: "all",
     jobSearch: "",
     jobSort: "newest",
-    adminSection: "review", // review|post|jobs|templates|proofs|users|settings|announcement
-    employeeSection: "review", // review|templates (employee: review queues + admin templates read-only)
+    adminSection: "review", // review|post|jobs|templates|proofs|referral-list|users|settings|announcement
+    employeeSection: "review", // review|templates|referral-list (employee: review queues + admin templates read-only + referral list view)
+    referralList: { loaded: false, error: "", items: [] },
     adminTemplates: { loaded: false, error: "", list: [] },
     staff: { submissions: [], deposits: [], withdraws: [], users: [] },
     staffLoaded: false,
@@ -1931,19 +1932,20 @@
     }
     if (!isAdminUser()) {
       // Employee: review queues + Admin templates (read-only, post as-is).
-      const empSections = [["review", "Review queues"], ["templates", "Templates"]];
+      const empSections = [["review", "Review queues"], ["templates", "Templates"], ["referral-list", "Referral list"]];
       const empChips = '<div class="chips section-chips">' + empSections.map(([id, label]) =>
         '<button type="button" class="chip' + (S.employeeSection === id ? " active" : "") +
         '" data-action="employee-section" data-section="' + id + '">' + label + "</button>").join("") + "</div>";
       const empBody = S.employeeSection === "templates"
-        ? employeeTemplatesHtml() : reviewQueuesHtml();
+        ? employeeTemplatesHtml()
+        : S.employeeSection === "referral-list" ? referralListHtml() : reviewQueuesHtml();
       return '<section class="row spread"><h2 style="margin:0">Employee</h2>' +
         '<span class="badge">Employee</span></section>' +
         "<section>" + empChips + "</section>" + empBody;
     }
     const sections = [
       ["review", "Review queues"], ["post", "Post a Task"], ["jobs", "My Jobs"],
-      ["templates", "Templates"], ["proofs", "All submissions/Proofs"],
+      ["templates", "Templates"], ["proofs", "All submissions/Proofs"], ["referral-list", "Referral list"],
       ["users", "Users"], ["store", "Store"], ["settings", "Settings"], ["announcement", "Announcement"],
     ];
     const chips = '<div class="chips section-chips">' + sections.map(([id, label]) =>
@@ -1957,6 +1959,7 @@
     else if (S.adminSection === "jobs") body = jobsHtml("admin");
     else if (S.adminSection === "templates") body = templatesHtml();
     else if (S.adminSection === "proofs") body = allSubmissionsHtml();
+    else if (S.adminSection === "referral-list") body = referralListHtml();
     else if (S.adminSection === "users") body = usersHtml();
     else if (S.adminSection === "store") body = adminStoreHtml();
     else if (S.adminSection === "settings") body = settingsHtml();
@@ -3081,6 +3084,76 @@
     }
     S.adminTemplates.loaded = true;
   }
+  async function loadReferralList() {
+    if (!S.user || !isStaffUser()) return;
+    try {
+      const data = await apiGet("/api/referral-list");
+      S.referralList.items = data.items || [];
+      S.referralList.error = "";
+    } catch (err) {
+      S.referralList.items = [];
+      S.referralList.error = err && err.status === 503
+        ? "Referral list abhi available nahi — server par service account set honay ke baad chalega."
+        : "Referral list load nahi ho saki — refresh karke dobara try karo.";
+    }
+    S.referralList.loaded = true;
+  }
+  function referralListHtml() {
+    const head = '<section class="card"><h2 style="margin-top:0">Referral list</h2>' +
+      '<p class="muted small">' + (isAdminUser()
+        ? "Third-party app (maslan HiFami) ki referral list ka screenshot roz upload karo — employee yahi dekh kar task proofs check karega. Apna password kisi ko mat do."
+        : "Admin ne jo referral list screenshot upload kiya hai, woh yahan dikhega. Proof wale username ko is list mein mila kar Approve / Needs Revise / Reject karo.") +
+      "</p>" +
+      (isAdminUser()
+        ? '<label class="field">Title (optional)<input type="text" id="ref-list-title" maxlength="120" placeholder="Maslan: HiFami 17 Dec" /></label>' +
+          '<label class="field">Screenshot<input type="file" id="ref-list-file" accept="image/*" /></label>' +
+          '<p class="hint">Screenshot auto-compress ho jayega. Sirf admin upload kar sakta hai, employee sirf dekhega.</p>' +
+          '<button class="btn block" data-action="referral-list-upload" ' + (S.busy ? "disabled" : "") + ">Upload screenshot</button>"
+        : "") +
+      "</section>";
+    if (!S.referralList.loaded) return head + '<div class="card empty">Referral list load ho rahi hai…</div>';
+    if (S.referralList.error) return head + '<div class="card empty">' + esc(S.referralList.error) + "</div>";
+    if (!S.referralList.items.length) {
+      return head + '<div class="card empty">Abhi koi referral list screenshot nahi hai.</div>';
+    }
+    const cards = S.referralList.items.map((x) =>
+      '<section class="card">' +
+        '<div class="row spread"><strong>' + esc(x.title || "Referral list") + "</strong>" +
+        '<span class="muted small">' + esc(fmtDate(x.createdAt)) + "</span></div>" +
+        '<img class="thumb" alt="Referral list screenshot" data-action="referral-list-view" data-id="' + esc(x.id) +
+        '" style="cursor:pointer" src="' + esc(x.imageUrl) + '" />' +
+        '<p class="hint">Screenshot par tap karo, bara nazar aayega.</p>' +
+        (isAdminUser() && x.canDelete
+          ? '<button class="btn ghost" data-action="referral-list-delete" data-id="' + esc(x.id) + '">Delete</button>'
+          : "") +
+      "</section>").join("");
+    return head + '<div class="list">' + cards + "</div>";
+  }
+  function referralImageSheetHtml() {
+    const x = S.referralList.items.find((i) => i.id === (S.sheet && S.sheet.id));
+    if (!x) return "";
+    return '<h2 style="margin-top:0">' + esc(x.title || "Referral list") + "</h2>" +
+      '<p class="muted small">' + esc(fmtDate(x.createdAt)) + "</p>" +
+      '<img class="thumb" alt="Referral list screenshot" src="' + esc(x.imageUrl) + '" />' +
+      '<button class="btn block" data-action="close-sheet" style="margin-top:16px">Band karo</button>';
+  }
+  async function uploadReferralScreenshot() {
+    if (S.busy || !isAdminUser()) return;
+    const fileEl = document.getElementById("ref-list-file");
+    const file = fileEl && fileEl.files && fileEl.files[0];
+    if (!file) return toast("Pehle screenshot choose karo.");
+    const title = ((document.getElementById("ref-list-title") || {}).value || "").trim();
+    S.busy = true; render();
+    try {
+      const imageUrl = await fileToDataUrl(file);
+      await apiPost("/api/referral-list/upload", { title, imageUrl });
+      toast("Referral list screenshot upload ho gaya.");
+      S.referralList.loaded = false;
+      await loadReferralList();
+    } catch (err) { toast((err && err.message) || "Upload nahi ho saka."); }
+    finally { S.busy = false; render(); }
+  }
+
   function employeeTemplatesHtml() {
     const head = '<section class="card"><h2 style="margin-top:0">Admin Templates</h2>' +
       '<p class="muted small">Ye Admin ke templates hain — sirf dekh sakte ho, edit nahi. ' +
@@ -3496,6 +3569,7 @@
     else if (S.sheet.type === "store-claim") inner = claimSheetHtml();
     else if (S.sheet.type === "store-product-form") inner = productFormSheetHtml();
     else if (S.sheet.type === "store-shop-form") inner = shopFormSheetHtml();
+    else if (S.sheet.type === "referral-image") inner = referralImageSheetHtml();
     return '<div class="overlay" data-action="overlay"><div class="sheet">' + inner + "</div></div>";
   }
 
@@ -3711,14 +3785,34 @@
       if (sec === "jobs") { S.jobsKind = "admin"; resetJobFilters(); }
       if (sec === "templates") { S.templatesContext = "admin"; S.templateSearch = ""; S.templateSort = "updated"; }
       if (sec === "store") { render(); await loadStore(); return render(); }
+      if (sec === "referral-list" && !S.referralList.loaded) {
+        render(); await loadReferralList(); return render();
+      }
       return render();
     }
     if (action === "employee-section") {
-      S.employeeSection = el.dataset.section === "templates" ? "templates" : "review";
+      S.employeeSection = ["templates", "referral-list"].includes(el.dataset.section)
+        ? el.dataset.section : "review";
       S.page = null;
       if (S.employeeSection === "templates" && !S.adminTemplates.loaded) {
         render(); await loadAdminTemplates(); return render();
       }
+      if (S.employeeSection === "referral-list" && !S.referralList.loaded) {
+        render(); await loadReferralList(); return render();
+      }
+      return render();
+    }
+    if (action === "referral-list-upload") return uploadReferralScreenshot();
+    if (action === "referral-list-view") {
+      S.sheet = { type: "referral-image", id: el.dataset.id }; return render();
+    }
+    if (action === "referral-list-delete") {
+      const item = S.referralList.items.find((x) => x.id === el.dataset.id) || {};
+      S.sheet = {
+        type: "confirm", title: "Delete screenshot?",
+        message: '"' + (item.title || "Referral list") + '" wala screenshot delete ho jayega.',
+        confirmLabel: "Delete", confirmAction: "referral-list-delete", id: el.dataset.id,
+      };
       return render();
     }
     if (action === "employee-post-template") {
@@ -3849,6 +3943,18 @@
           await apiPost("/api/store/admin/delete", { kind: sheet.kind, id: sheet.id });
           toast("Delete ho gaya.");
           await loadAll();
+        } catch (err) { toast((err && err.message) || "Delete nahi ho saka."); }
+        finally { S.busy = false; render(); }
+        return;
+      }
+      if (sheet.confirmAction === "referral-list-delete") {
+        if (S.busy) return;
+        S.busy = true; render();
+        try {
+          await apiPost("/api/referral-list/delete", { id: sheet.id });
+          toast("Screenshot delete ho gaya.");
+          S.referralList.loaded = false;
+          await loadReferralList();
         } catch (err) { toast((err && err.message) || "Delete nahi ho saka."); }
         finally { S.busy = false; render(); }
         return;
