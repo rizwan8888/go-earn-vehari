@@ -592,3 +592,22 @@ se deta hai (VPS par default 3000).
 - Saare endpoints ID-token verified hain, poster identity server
   task doc se resolve karta hai, email kahin expose nahi hota, aur
   Firestore Rules republish nahi chahiye. Money logic change nahi.
+
+## Sign in with Google (2026-12-17)
+
+- Login/Sign up page par email form ke neeche **Continue with Google**
+  button (Google G styling, "or" divider). Firebase
+  `signInWithPopup(GoogleAuthProvider)`; popup blocked/closed ho to
+  `signInWithRedirect` fallback, return par `getRedirectResult`
+  handle hota hai. Errors English mein saaf dikhte hain; same email
+  par password account pehle se ho to message aata hai ke password
+  se login karo.
+- Pehle Google login par users doc email-signup jaisa banta hai
+  (name Google profile se, referralCode generate, balance 0,
+  admin/employee auto-grant nahi). Referral code optional field mein
+  pehle likha ho (ya `?ref=` link se aaya ho) to `referredBy` set
+  hota hai aur referral record banta hai — code sessionStorage mein
+  popup/redirect ke paar mehfooz rehta hai. Maujooda profile kabhi
+  overwrite nahi hota (balance/upgrade/admin/employee/referral).
+- Firebase Auth mein Google sign-in enabled aur Railway domain
+  Authorised domains mein pehle se hai. Money logic change nahi.

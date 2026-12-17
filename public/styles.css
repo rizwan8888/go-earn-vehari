@@ -222,6 +222,13 @@ html[data-theme="dark"] .error { background: #450a0a; color: #fca5a5; }
 .auth-logo { text-align: center; }
 .auth-logo .mark { font-size: 44px; }
 .auth-logo h1 { margin: 6px 0 2px; font-size: 28px; }
+.auth-divider { display: flex; align-items: center; gap: 12px; margin: 16px 0 12px; color: var(--muted); font-size: 13px; }
+.auth-divider::before, .auth-divider::after { content: ""; flex: 1; border-top: 1px solid var(--border); }
+.btn.google-btn {
+  background: #fff; color: #1f1f1f; border: 1px solid var(--border);
+  display: flex; align-items: center; justify-content: center; gap: 10px;
+}
+.btn.google-btn .g-mark { width: 20px; height: 20px; flex: none; }
 .toast {
   position: fixed; left: 50%; transform: translateX(-50%); bottom: 96px; z-index: 60;
   background: var(--text); color: var(--bg); padding: 11px 18px; border-radius: 999px;

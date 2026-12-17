@@ -348,29 +348,57 @@
     return code;
   }
 
-  async function ensureProfile(user, name, referredByCode) {
-    let profile = await loadProfile(user.uid);
-    if (!profile) {
-      const doc = {
-        name: name || (user.email || "").split("@")[0],
-        email: user.email || "",
-        referralCode: genReferralCode(),
-        referredBy: referredByCode || "",
-        mainBalance: 0,
-        upgradeStatus: false,
-        isAdmin: false,
-        isEmployee: false,
-        fcmToken: "",
-        createdAt: TS(),
-      };
-      await db.collection("users").doc(user.uid).set(doc);
-      profile = { id: user.uid, ...doc };
-    }
-    S.profile = profile;
-    return profile;
+  // Google sign-in: referral code entered before tapping "Continue with
+  // Google" (or from a ?ref= link) survives the popup/redirect round-trip
+  // in sessionStorage and is applied only when the profile is first created.
+  const GOOGLE_REF_KEY = "goearn-google-ref";
+  const pendingGoogleRef = () => {
+    try { return sessionStorage.getItem(GOOGLE_REF_KEY) || ""; } catch (e) { return ""; }
+  };
+  const clearGoogleRef = () => {
+    try { sessionStorage.removeItem(GOOGLE_REF_KEY); } catch (e) { /* ignore */ }
+  };
+
+  let ensureProfileInFlight = null; // { uid, promise } — auth-state + popup handler race guard
+  function ensureProfile(user, name, referredByCode) {
+    if (ensureProfileInFlight && ensureProfileInFlight.uid === user.uid)
+      return ensureProfileInFlight.promise;
+    const promise = (async () => {
+      let profile = await loadProfile(user.uid);
+      if (!profile) {
+        const doc = {
+          name: name || user.displayName || (user.email || "").split("@")[0],
+          email: user.email || "",
+          referralCode: genReferralCode(),
+          referredBy: referredByCode || pendingGoogleRef() || "",
+          mainBalance: 0,
+          upgradeStatus: false,
+          isAdmin: false,
+          isEmployee: false,
+          fcmToken: "",
+          createdAt: TS(),
+        };
+        await db.collection("users").doc(user.uid).set(doc);
+        profile = { id: user.uid, ...doc, __created: true };
+      }
+      // Existing profile: never overwrite balance/upgrade/admin/employee/referral.
+      clearGoogleRef();
+      S.profile = profile;
+      return profile;
+    })();
+    ensureProfileInFlight = { uid: user.uid, promise };
+    promise.catch(() => {}).finally(() => {
+      if (ensureProfileInFlight && ensureProfileInFlight.promise === promise)
+        ensureProfileInFlight = null;
+    });
+    return promise;
   }
 
+  const recordedReferralKeys = new Set();
   async function recordReferral(code) {
+    const key = (S.user ? S.user.uid : "") + ":" + code;
+    if (recordedReferralKeys.has(key)) return null;
+    recordedReferralKeys.add(key);
     // Server resolves the code + creates the pending sign-up record.
     // Non-fatal: account works even if the server env is not set yet.
     try {
@@ -428,6 +456,45 @@
     }
   }
 
+  async function handleGoogleSignIn() {
+    if (S.busy) return;
+    S.error = ""; S.notice = "";
+    const ref = ((document.getElementById("auth-ref") || {}).value || "").trim() || refFromUrl();
+    try {
+      if (ref) sessionStorage.setItem(GOOGLE_REF_KEY, ref);
+      else sessionStorage.removeItem(GOOGLE_REF_KEY);
+    } catch (e) { /* ignore */ }
+    const provider = new firebase.auth.GoogleAuthProvider();
+    provider.setCustomParameters({ prompt: "select_account" });
+    S.busy = true; render();
+    try {
+      const cred = await auth.signInWithPopup(provider);
+      S.user = cred.user;
+      const profile = await ensureProfile(cred.user, cred.user.displayName || "", ref);
+      if (profile && profile.__created && ref) await recordReferral(ref);
+      await loadAll();
+      toast("Welcome to Go Earn Vehari!");
+    } catch (err) {
+      const code = (err && err.code) || "";
+      // Popup blocked/closed (common on mobile): fall back to redirect.
+      if (code.includes("popup-blocked") || code.includes("popup-closed") ||
+          code.includes("cancelled-popup-request") ||
+          code.includes("operation-not-supported-in-this-environment")) {
+        try {
+          await auth.signInWithRedirect(provider);
+          return; // page navigates away; result handled on return
+        } catch (redirectErr) {
+          S.error = friendlyAuthError(redirectErr);
+        }
+      } else {
+        S.error = friendlyAuthError(err);
+      }
+    } finally {
+      S.busy = false;
+      render();
+    }
+  }
+
   function friendlyAuthError(err) {
     const code = (err && err.code) || "";
     if (code.includes("email-already-in-use")) return "This email is already registered — please log in.";
@@ -436,6 +503,12 @@
     if (code.includes("weak-password")) return "Keep your password at least 6 characters long.";
     if (code.includes("invalid-email")) return "Enter a valid email.";
     if (code.includes("network")) return "Check your internet connection.";
+    if (code.includes("account-exists-with-different-credential"))
+      return "This email already has a password account — please log in with your password instead.";
+    if (code.includes("popup-closed") || code.includes("cancelled-popup-request"))
+      return "Google sign-in was closed — please try again.";
+    if (code.includes("popup-blocked"))
+      return "Your browser blocked the Google popup — please allow popups and try again.";
     if (code.includes("unauthorized-domain"))
       return "This domain is not authorized in Firebase — the domain will need to be authorized on deploy.";
     return (err && err.message) || "Something went wrong, please try again.";
@@ -3751,6 +3824,20 @@
       '<button class="btn block" type="submit" ' + (S.busy ? "disabled" : "") + ">" +
         (mode === "signup" ? "Sign up" : mode === "forgot" ? "Send reset email" : "Login") + "</button>" +
       "</form>" +
+      (mode !== "forgot"
+        ? '<div class="auth-divider"><span>or</span></div>' +
+          '<button class="btn block google-btn" type="button" data-action="google-signin" ' +
+          (S.busy ? "disabled" : "") + ">" +
+          '<svg class="g-mark" viewBox="0 0 48 48" aria-hidden="true">' +
+          '<path fill="#FFC107" d="M43.6 20.1H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 8 3l5.7-5.7C34.3 6.1 29.3 4 24 4 13 4 4 13 4 24s9 20 20 20 20-9 20-20c0-1.3-.1-2.6-.4-3.9z"/>' +
+          '<path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 8 3l5.7-5.7C34.3 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/>' +
+          '<path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-7.9l-6.5 5C9.5 39.6 16.2 44 24 44z"/>' +
+          '<path fill="#1976D2" d="M43.6 20.1H42V20H24v8h11.3c-.8 2.3-2.3 4.3-4.1 5.6l6.2 5.2C36.9 39.2 44 34 44 24c0-1.3-.1-2.6-.4-3.9z"/>' +
+          "</svg>Continue with Google</button>" +
+          (mode === "signup"
+            ? '<p class="muted small" style="text-align:center;margin:8px 0 0">Have a referral code? Enter it above before continuing with Google.</p>'
+            : "")
+        : "") +
       '<div class="row spread" style="margin-top:14px">' +
         (mode !== "login" ? '<button class="link" data-action="auth-mode" data-mode="login">Login</button>' : "<span></span>") +
         (mode !== "signup" ? '<button class="link" data-action="auth-mode" data-mode="signup">Sign up</button>' : "") +
@@ -3855,6 +3942,7 @@
     if (action === "toggle-menu") { S.menuOpen = !S.menuOpen; return render(); }
     if (action === "go") { S.tab = el.dataset.tab; S.page = null; S.menuOpen = false; return render(); }
     if (action === "auth-mode") { S.authMode = el.dataset.mode; S.error = ""; S.notice = ""; return render(); }
+    if (action === "google-signin") return handleGoogleSignIn();
     if (action === "toggle-theme") {
       const next = isDark() ? "light" : "dark";
       localStorage.setItem("gev-theme", next);
@@ -4409,7 +4497,9 @@
     S.user = user;
     if (user) {
       try {
-        await ensureProfile(user, "", "");
+        const ref = pendingGoogleRef();
+        const profile = await ensureProfile(user, user.displayName || "", ref);
+        if (profile && profile.__created && ref) await recordReferral(ref);
         await loadAll();
       } catch (err) {
         console.warn(err);
@@ -4425,6 +4515,23 @@
       S.gatewayMessage = "";
       if (refFromUrl()) S.authMode = "signup";
     }
+    S.loading = false;
+    render();
+  });
+
+  // Google redirect fallback result (popup blocked/closed on mobile).
+  auth.getRedirectResult().then(async (result) => {
+    if (result && result.user) {
+      S.user = result.user;
+      const ref = pendingGoogleRef();
+      const profile = await ensureProfile(result.user, result.user.displayName || "", ref);
+      if (profile && profile.__created && ref) await recordReferral(ref);
+      await loadAll();
+      S.loading = false;
+      render();
+    }
+  }).catch((err) => {
+    S.error = friendlyAuthError(err);
     S.loading = false;
     render();
   });
