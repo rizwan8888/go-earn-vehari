@@ -797,8 +797,7 @@
       if (r.type === "screenshot") {
         return '<div class="proof-item">' + head +
           '<p class="hint">Upload a screenshot (max 2MB, it will be auto-compressed)</p>' +
-          '<input type="file" id="proof-file-' + i + '" accept="image/*" />' +
-          '<span id="proof-preview-' + i + '"></span></div>';
+          '<input type="file" id="proof-file-' + i + '" accept="image/*" /></div>';
       }
       return '<div class="proof-item">' + head +
         '<p class="hint">Type your proof here. Never send a password.</p>' +
@@ -4455,7 +4454,7 @@
     }
   });
 
-  // Screenshot preview in proof sheet.
+  // Change events (proof file inputs show file name only, no preview).
   document.addEventListener("change", (ev) => {
     const el = ev.target;
     if (el.id === "wd-method") { S.wdDraft.method = el.value; return render(); }
@@ -4482,13 +4481,6 @@
     if (el.id === "claim-shop") {
       el.dispatchEvent(new Event("input", { bubbles: true }));
       return;
-    }
-    const m = /^proof-file-(\d+)$/.exec(ev.target.id || "");
-    if (!m) return;
-    const file = ev.target.files && ev.target.files[0];
-    const slot = document.getElementById("proof-preview-" + m[1]);
-    if (slot && file) {
-      slot.innerHTML = '<img class="thumb" alt="Selected screenshot" src="' + URL.createObjectURL(file) + '" />';
     }
   });
 

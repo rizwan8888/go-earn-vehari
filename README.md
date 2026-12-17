@@ -611,3 +611,13 @@ se deta hai (VPS par default 3000).
   overwrite nahi hota (balance/upgrade/admin/employee/referral).
 - Firebase Auth mein Google sign-in enabled aur Railway domain
   Authorised domains mein pehle se hai. Money logic change nahi.
+
+## Proof file name only (2026-12-17)
+
+- Submit proofs page (aur Needs Revise resubmit, wohi form) par
+  screenshot proof choose karne ke baad sirf **Choose file + file
+  ka naam** dikhta hai, SproutGigs ki tarah — full screenshot
+  preview nahi dikhta. Upload/compression/submit logic waisa hi
+  hai; reviewer ko screenshot review queues/Proofs mein pehle ki
+  tarah dikhta hai. Comment box nahi hai. Baaki image uploads
+  (deposit, store claim, referral list) change nahi hue.
