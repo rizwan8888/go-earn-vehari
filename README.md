@@ -569,3 +569,26 @@ se deta hai (VPS par default 3000).
   (ID-token verified, uid hamesha token se — query param se nahi,
   is liye koi doosre ka profile/email/balance nahi dekh sakta).
   Money/logic change nahi hui.
+
+## Report / Hide / Block / Follow buttons (2026-12-17)
+
+- Task submit page par poster box ke neeche SproutGigs-style row:
+  **Report Job | Hide Job | Block Buyer | Follow Buyer** (Follow green
+  button; states: Unhide / Unblock / Following ✓). Apni task par
+  Block/Follow nahi dikhta (khud ko block/follow nahi kar sakte).
+- **Report Job:** wajah likhna lazmi; report server-side
+  `job_reports` mein save hoti hai, Admin panel ke naye **Reports**
+  section mein dikhti hai (task, poster, report karne wala, wajah,
+  date; Resolve/Delete). Employee ko Reports access nahi. Ek user ki
+  ek task par ek hi open report rehti hai.
+- **Hide Job / Block Buyer:** woh task / us poster ke saare tasks
+  sirf us user ki Tasks list (aur Home Today's tasks, category
+  counts) se chhup jate hain. Preferences server-side
+  `user_task_prefs` mein per-user save hoti hain.
+- **Follow Buyer:** poster naya task post kare (poster post, admin
+  post, repost, ya employee template post) to followers ko in-app
+  notification milta hai: "New task from <name>". Har task par sirf
+  ek dafa (`followersNotifiedAt` flag).
+- Saare endpoints ID-token verified hain, poster identity server
+  task doc se resolve karta hai, email kahin expose nahi hota, aur
+  Firestore Rules republish nahi chahiye. Money logic change nahi.

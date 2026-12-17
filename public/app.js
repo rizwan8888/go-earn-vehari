@@ -90,6 +90,8 @@
     adminSection: "review", // review|post|jobs|templates|proofs|referral-list|users|settings|announcement
     employeeSection: "review", // review|templates|referral-list (employee: review queues + admin templates read-only + referral list view)
     referralList: { loaded: false, error: "", items: [] },
+    taskPrefs: { loaded: false, hiddenTaskIds: [], blockedPosterUids: [], followedPosterUids: [] },
+    adminReports: { loaded: false, error: "", items: [] },
     myProfile: { loaded: false, loading: false, error: "", data: null },
     adminTemplates: { loaded: false, error: "", list: [] },
     staff: { submissions: [], deposits: [], withdraws: [], users: [] },
@@ -333,6 +335,7 @@
       S.staffLoaded = false;
     }
     await loadStore();
+    await loadTaskPrefs();
     // Phase 3: settings (re)loaded — re-arm auto-logout, register FCM token.
     armAutoLogout();
     initFcm();
@@ -498,7 +501,13 @@
   }
 
   // ------------------------------------------------------------------ views
-  const liveTasks = () => S.tasks.filter(isLiveTask);
+  // Poster identity: poster uid, else employee uid (employee-posted
+  // admin task), else admin uid — same person the poster box names.
+  const posterIdentity = (t) =>
+    (t && (t.postedBy || t.postedByEmployeeUid || t.createdByAdmin)) || "";
+  const liveTasks = () => S.tasks.filter((t) => isLiveTask(t) &&
+    !S.taskPrefs.hiddenTaskIds.includes(t.id) &&
+    !S.taskPrefs.blockedPosterUids.includes(posterIdentity(t)));
   const signupReferrals = () =>
     S.referrals.filter((r) => !r.kind || r.kind === "signup");
 
@@ -738,6 +747,7 @@
       (reviseSub ? reviseReasonHtml(reviseSub) +
         '<p class="muted small">Fix your proof and submit it again — this same submission will be updated, a new one will not be created.</p>' : "") +
       posterProfileBoxHtml(task) +
+      jobActionsHtml(task) +
       '<section class="sg-section">' + sgHead("What is expected from freelancers?") +
         '<ol class="sg-list">' + expected.map((s) => "<li>" + esc(s) + "</li>").join("") + "</ol></section>" +
       '<section class="sg-section">' + sgHead("Required proof that task was finished?") +
@@ -749,6 +759,109 @@
         (S.busy ? "disabled" : "") + ">" +
         (S.sheet && S.sheet.submissionId ? "SUBMIT PROOF AGAIN" : "SUBMIT PROOFS") +
         "</button></div>";
+  }
+
+
+  // Report Job | Hide Job | Block Buyer | Follow Buyer (SproutGigs-style
+  // row under the poster box). Preferences are per-user, server-side.
+  function jobActionsHtml(task) {
+    const identity = posterIdentity(task);
+    const own = identity && S.user && identity === S.user.uid;
+    const hidden = S.taskPrefs.hiddenTaskIds.includes(task.id);
+    const blocked = identity && S.taskPrefs.blockedPosterUids.includes(identity);
+    const following = identity && S.taskPrefs.followedPosterUids.includes(identity);
+    const link = (action, label, cls) =>
+      '<button type="button" class="job-action-link ' + (cls || "") +
+      '" data-action="' + action + '" data-id="' + esc(task.id) + '">' + label + "</button>";
+    return '<div class="job-actions-row">' +
+      link("job-report-open", "Report Job", "danger-link") +
+      '<span class="job-action-sep">|</span>' +
+      link("job-hide", hidden ? "Unhide Job" : "Hide Job") +
+      (own ? "" :
+        '<span class="job-action-sep">|</span>' +
+        link("job-block", blocked ? "Unblock Buyer" : "Block Buyer") +
+        '<button type="button" class="btn small-btn follow-btn" data-action="job-follow" data-id="' +
+        esc(task.id) + '">' + (following ? "Following ✓" : "Follow Buyer") + "</button>") +
+      "</div>";
+  }
+  function jobReportSheetHtml() {
+    const task = S.tasks.find((t) => t.id === (S.sheet && S.sheet.id));
+    return "<h2>Report Job</h2>" +
+      '<p class="muted small">"' + esc((task && task.title) || "Task") +
+      '" — tell the admin what is wrong with this job. The poster will not see your name.</p>' +
+      '<label class="field">Reason<textarea id="job-report-reason" maxlength="500" ' +
+      'placeholder="Write the reason"></textarea></label>' +
+      '<div class="row" style="margin-top:16px">' +
+      '<button class="btn ghost" data-action="close-sheet" style="flex:1">CANCEL</button>' +
+      '<button class="btn" data-action="job-report-send" data-id="' + esc(S.sheet.id) +
+      '" style="flex:1" ' + (S.busy ? "disabled" : "") + ">SEND REPORT</button></div>";
+  }
+  async function loadTaskPrefs() {
+    if (!S.user) return;
+    try {
+      const data = await apiGet("/api/task-prefs");
+      const prefs = data.prefs || {};
+      S.taskPrefs = {
+        loaded: true,
+        hiddenTaskIds: prefs.hiddenTaskIds || [],
+        blockedPosterUids: prefs.blockedPosterUids || [],
+        followedPosterUids: prefs.followedPosterUids || [],
+      };
+    } catch (err) { console.warn("task-prefs:", err && err.message); }
+  }
+  async function toggleTaskPref(kind, taskId) {
+    const task = S.tasks.find((t) => t.id === taskId);
+    if (!task || S.busy) return;
+    const identity = posterIdentity(task);
+    const current = kind === "hide" ? S.taskPrefs.hiddenTaskIds.includes(taskId)
+      : kind === "block" ? S.taskPrefs.blockedPosterUids.includes(identity)
+      : S.taskPrefs.followedPosterUids.includes(identity);
+    const on = !current;
+    S.busy = true; render();
+    try {
+      const data = await apiPost("/api/task-prefs/toggle", { kind, taskId, on });
+      const prefs = data.prefs || {};
+      S.taskPrefs = {
+        loaded: true,
+        hiddenTaskIds: prefs.hiddenTaskIds || [],
+        blockedPosterUids: prefs.blockedPosterUids || [],
+        followedPosterUids: prefs.followedPosterUids || [],
+      };
+      if (kind === "hide") {
+        toast(on ? "Job hidden — it will not show in your Tasks list." : "Job unhidden.");
+        if (on) S.sheet = null;
+      } else if (kind === "block") {
+        toast(on ? "Buyer blocked — their jobs will not show in your Tasks list."
+          : "Buyer unblocked.");
+        if (on) S.sheet = null;
+      } else {
+        toast(on ? "Following — you will get a notification when this poster posts a new task."
+          : "Unfollowed.");
+      }
+    } catch (err) {
+      apiErrorToast(err, "Could not save.", true);
+    } finally { S.busy = false; render(); }
+  }
+  async function sendJobReport(taskId) {
+    const reason = ((document.getElementById("job-report-reason") || {}).value || "").trim();
+    if (!reason) return toast("Please write the reason for the report.");
+    if (S.busy) return;
+    S.busy = true; render();
+    try {
+      const r = await apiPost("/api/job-report", { taskId, reason });
+      S.sheet = null;
+      toast(r.alreadyReported
+        ? "You already reported this job — the admin will check it."
+        : "Report sent — the admin will check this job.");
+    } catch (err) {
+      apiErrorToast(err, "Could not send the report.", true);
+    } finally { S.busy = false; render(); }
+  }
+  // After posting a task from the browser, tell the server so the
+  // poster's followers get a notification. Best-effort, never blocks.
+  async function notifyFollowersAfterPost(taskId) {
+    try { await apiPost("/api/task-posted", { taskId }); }
+    catch (err) { console.warn("task-posted:", err && err.message); }
   }
 
   // Compress screenshot to a data URL that fits a Firestore document (<1MB).
@@ -1922,7 +2035,7 @@
     }
     const sections = [
       ["review", "Review queues"], ["post", "Post a Task"], ["jobs", "My Jobs"],
-      ["templates", "Templates"], ["proofs", "All submissions/Proofs"], ["referral-list", "Referral list"],
+      ["templates", "Templates"], ["proofs", "All submissions/Proofs"], ["referral-list", "Referral list"], ["reports", "Reports"],
       ["users", "Users"], ["store", "Store"], ["settings", "Settings"], ["announcement", "Announcement"],
     ];
     const chips = '<div class="chips section-chips">' + sections.map(([id, label]) =>
@@ -1937,6 +2050,7 @@
     else if (S.adminSection === "templates") body = templatesHtml();
     else if (S.adminSection === "proofs") body = allSubmissionsHtml();
     else if (S.adminSection === "referral-list") body = referralListHtml();
+    else if (S.adminSection === "reports") body = adminReportsHtml();
     else if (S.adminSection === "users") body = usersHtml();
     else if (S.adminSection === "store") body = adminStoreHtml();
     else if (S.adminSection === "settings") body = settingsHtml();
@@ -2833,7 +2947,7 @@
         if (S.tab === "admin") S.adminSection = "templates";
       } else if (d.kind === "admin") {
         if (!isAdminUser()) throw new Error("Sirf admin admin-task post kar sakta hai.");
-        await db.collection("tasks").add({
+        const adminTaskRef = await db.collection("tasks").add({
           ...f, postedBy: "", createdByAdmin: S.user.uid, status: "active",
           escrowHeld: 0, commissionHold: 0, platformFee: 0, approvedCount: 0,
           createdAt: TS(), updatedAt: TS(),
@@ -2841,6 +2955,7 @@
         if (d.saveTemplate) {
           await db.collection("job_templates").add({ ...templateDoc(f, "admin"), createdAt: TS(), updatedAt: TS() });
         }
+        await notifyFollowersAfterPost(adminTaskRef.id);
         toast("Admin task post ho gaya.");
         S.draft = null;
         await loadAll();
@@ -2883,6 +2998,7 @@
           });
           if (tplRef) tx.set(tplRef, { ...templateDoc(f, "poster"), createdAt: TS(), updatedAt: TS() });
         });
+        await notifyFollowersAfterPost(taskRef.id);
         toast("Task posted — " + money(hold) + " held" +
           (chargedFee === 0 ? " (no platform fee, it is one of the first 10 tasks)." : "."));
         S.draft = null;
@@ -3224,6 +3340,60 @@
       S.referralList.loaded = false;
       await loadReferralList();
     } catch (err) { toast((err && err.message) || "Upload nahi ho saka."); }
+    finally { S.busy = false; render(); }
+  }
+
+
+  // Admin-only job reports (Report Job button on the task page).
+  async function loadAdminReports() {
+    if (!S.user || !isAdminUser()) return;
+    try {
+      const data = await apiGet("/api/admin/reports");
+      S.adminReports.items = data.reports || [];
+      S.adminReports.error = "";
+    } catch (err) {
+      S.adminReports.items = [];
+      S.adminReports.error = err && err.status === 503
+        ? "Reports abhi available nahi — server par service account set honay ke baad chalen ge."
+        : "Reports load nahi ho sakin — refresh karke dobara try karo.";
+    }
+    S.adminReports.loaded = true;
+  }
+  function adminReportsHtml() {
+    const head = '<section class="card"><h2 style="margin-top:0">Reports</h2>' +
+      '<p class="muted small">Users ne jo jobs report ki hain woh yahan dikhti hain. ' +
+      "Check karke Resolve kar do, ya report delete kar do. Ye section sirf admin ke liye hai.</p></section>";
+    if (!S.adminReports.loaded) return head + '<div class="card empty">Reports load ho rahi hain…</div>';
+    if (S.adminReports.error) return head + '<div class="card empty">' + esc(S.adminReports.error) + "</div>";
+    if (!S.adminReports.items.length) {
+      return head + '<div class="card empty">Abhi koi report nahi hai.</div>';
+    }
+    const cards = S.adminReports.items.map((r) =>
+      '<article class="card"><div class="row spread"><strong>' + esc(r.taskTitle || "Task") + "</strong>" +
+      '<span class="pill ' + (r.status === "resolved" ? "approved" : "pending") + '">' +
+      (r.status === "resolved" ? "Resolved" : "Open") + "</span></div>" +
+      '<div class="small muted">Poster: ' + esc(r.posterName || "—") +
+      " · Report karne wala: " + esc(r.reporterName || "—") +
+      " · " + esc(fmtDate(r.createdAt)) + "</div>" +
+      '<p class="small" style="margin:8px 0 0">' + esc(r.reason || "") + "</p>" +
+      '<div class="job-actions">' +
+      (r.status !== "resolved"
+        ? '<button class="btn small-btn" data-action="report-resolve" data-id="' + esc(r.id) + '"' +
+          (S.busy ? " disabled" : "") + ">Resolve</button>"
+        : "") +
+      '<button class="btn ghost small-btn" data-action="report-delete" data-id="' + esc(r.id) + '"' +
+      (S.busy ? " disabled" : "") + ">Delete</button>" +
+      "</div></article>").join("");
+    return head + '<section class="list">' + cards + "</section>";
+  }
+  async function adminReportAction(id, action) {
+    if (S.busy) return;
+    S.busy = true; render();
+    try {
+      await apiPost("/api/admin/reports/resolve", { id, action });
+      toast(action === "delete" ? "Report delete ho gayi." : "Report resolve ho gayi.");
+      await loadAdminReports();
+    } catch (err) { toast((err && err.message) || "Report update nahi ho saki."); }
     finally { S.busy = false; render(); }
   }
 
@@ -3644,6 +3814,7 @@
     else if (S.sheet.type === "store-product-form") inner = productFormSheetHtml();
     else if (S.sheet.type === "store-shop-form") inner = shopFormSheetHtml();
     else if (S.sheet.type === "referral-image") inner = referralImageSheetHtml();
+    else if (S.sheet.type === "job-report") inner = jobReportSheetHtml();
     return '<div class="overlay" data-action="overlay"><div class="sheet">' + inner + "</div></div>";
   }
 
@@ -3764,7 +3935,11 @@
       S.sheet = { type: el.dataset.sheet };
       return render();
     }
-    if (action === "close-sheet") { S.sheet = null; return render(); }
+    if (action === "close-sheet") {
+      const back = S.sheet && S.sheet.returnTaskId;
+      S.sheet = back ? { type: "proof", taskId: back } : null;
+      return render();
+    }
     if (action === "submit-proof") return submitProof(el.dataset.id);
     if (action === "submit-deposit") return submitDeposit();
     if (action === "submit-withdraw") {
@@ -3870,6 +4045,9 @@
       if (sec === "referral-list" && !S.referralList.loaded) {
         render(); await loadReferralList(); return render();
       }
+      if (sec === "reports") {
+        render(); await loadAdminReports(); return render();
+      }
       return render();
     }
     if (action === "employee-section") {
@@ -3884,6 +4062,27 @@
       }
       return render();
     }
+    if (action === "job-report-open") {
+      S.sheet = { type: "job-report", id: el.dataset.id, returnTaskId: el.dataset.id }; return render();
+    }
+    if (action === "job-report-send") return sendJobReport(el.dataset.id);
+    if (action === "job-hide") return toggleTaskPref("hide", el.dataset.id);
+    if (action === "job-follow") return toggleTaskPref("follow", el.dataset.id);
+    if (action === "job-block") {
+      const task = S.tasks.find((t) => t.id === el.dataset.id);
+      const identity = task ? posterIdentity(task) : "";
+      if (identity && S.taskPrefs.blockedPosterUids.includes(identity)) {
+        return toggleTaskPref("block", el.dataset.id);
+      }
+      S.sheet = {
+        type: "confirm", title: "Block this buyer?",
+        message: "All jobs from this poster will be hidden from your Tasks list. You can unblock anytime from a job page.",
+        confirmLabel: "Block", confirmAction: "job-block", id: el.dataset.id, returnTaskId: el.dataset.id,
+      };
+      return render();
+    }
+    if (action === "report-resolve") return adminReportAction(el.dataset.id, "resolve");
+    if (action === "report-delete") return adminReportAction(el.dataset.id, "delete");
     if (action === "referral-list-upload") return uploadReferralScreenshot();
     if (action === "referral-list-view") {
       S.sheet = { type: "referral-image", id: el.dataset.id }; return render();
@@ -4015,6 +4214,7 @@
     if (action === "confirm-yes") {
       const sheet = S.sheet;
       S.sheet = null;
+      if (sheet.confirmAction === "job-block") return toggleTaskPref("block", sheet.id);
       if (sheet.confirmAction === "employee-post") return postFromAdminTemplate(sheet.id);
       if (sheet.confirmAction === "close") return closeOrDeleteJob(sheet.id, false);
       if (sheet.confirmAction === "delete") return closeOrDeleteJob(sheet.id, true);

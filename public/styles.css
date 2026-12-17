@@ -367,3 +367,16 @@ a.btn { display: inline-block; text-decoration: none; }
 .profile-strong { color: var(--green); font-weight: 800; }
 .level-badge { background: #dcfce7; color: #166534; white-space: nowrap; }
 html[data-theme="dark"] .level-badge { background: #052e16; color: #86efac; }
+
+/* Report / Hide / Block / Follow row on the task submit page */
+.job-actions-row {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+  margin-top: 12px; font-size: 14px;
+}
+.job-action-link {
+  background: none; border: 0; padding: 2px 0; cursor: pointer;
+  color: var(--accent-strong); font-size: 14px; font-weight: 600;
+}
+.job-action-link.danger-link { color: var(--red, #d33); }
+.job-action-sep { color: var(--muted); }
+.follow-btn { margin-left: auto; background: var(--green); color: #fff; }

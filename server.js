@@ -1288,6 +1288,7 @@ app.post("/api/employee/post-template", async (req, res) => {
       }
       return { title: fields.title, reward: fields.reward, workerCount: fields.workerCount };
     });
+    await notifyFollowersOfTask(admin, db, taskRef.id);
     return res.json({ ok: true, taskId: taskRef.id, ...result });
   } catch (err) {
     return sendApiError(res, err, "employee post-template");
@@ -1858,6 +1859,282 @@ app.get("/api/my-profile", async (req, res) => {
     });
   } catch (err) {
     return sendApiError(res, err, "my profile");
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Report / Hide / Block / Follow on the task submit page (SproutGigs-style)
+//
+// Per-user preferences live in the server-only user_task_prefs collection
+// (one doc per uid: hiddenTaskIds, blockedPosterUids, followedPosterUids)
+// and job reports in server-only job_reports, both accessed via
+// firebase-admin only — no Firestore Rules republish, no email exposure.
+// Poster identity = postedBy (poster task), else postedByEmployeeUid
+// (employee-posted admin task), else createdByAdmin — the same identity
+// whose name the poster profile box shows. Followers get an in-app
+// notification when that poster posts a new task (poster post, admin
+// post and employee template post all funnel into notifyFollowersOfTask;
+// the followersNotifiedAt flag on the task makes it once-only).
+// ---------------------------------------------------------------------------
+
+function posterIdentityOf(task) {
+  const t = task || {};
+  if (isNonEmptyString(t.postedBy)) return t.postedBy.trim();
+  if (isNonEmptyString(t.postedByEmployeeUid)) return t.postedByEmployeeUid.trim();
+  if (isNonEmptyString(t.createdByAdmin)) return t.createdByAdmin.trim();
+  return "";
+}
+function prefsOut(data) {
+  const d = data || {};
+  const arr = (v) => (Array.isArray(v) ? v.filter(isNonEmptyString) : []);
+  return {
+    hiddenTaskIds: arr(d.hiddenTaskIds),
+    blockedPosterUids: arr(d.blockedPosterUids),
+    followedPosterUids: arr(d.followedPosterUids),
+  };
+}
+async function displayNameOf(db, uid, fallback) {
+  if (!uid) return fallback || "";
+  const snap = await db.collection("users").doc(uid).get();
+  const user = snap.exists ? (snap.data() || {}) : {};
+  if (isNonEmptyString(user.name)) {
+    // Never show an email address as the display name.
+    return user.name.trim().split("@")[0].slice(0, 60) || fallback || "";
+  }
+  return fallback || "";
+}
+
+// Notify followers of the task's poster about the new task. Once-only
+// per task (followersNotifiedAt claimed in a transaction first), skips
+// the poster themself, best-effort: never throws into a posting flow.
+async function notifyFollowersOfTask(admin, db, taskId) {
+  try {
+    const taskRef = db.collection("tasks").doc(taskId);
+    const claimed = await db.runTransaction(async (tx) => {
+      const snap = await tx.get(taskRef);
+      if (!snap.exists) return null;
+      const task = snap.data() || {};
+      if (task.followersNotifiedAt) return null;
+      tx.update(taskRef, { followersNotifiedAt: serverTimestamp(admin) });
+      return task;
+    });
+    if (!claimed) return { notified: 0 };
+    const identity = posterIdentityOf(claimed);
+    if (!identity) return { notified: 0 };
+    const prefsSnap = await db.collection("user_task_prefs")
+      .where("followedPosterUids", "array-contains", identity).limit(500).get();
+    const followerUids = prefsSnap.docs.map((d) => d.id).filter((u) => u !== identity);
+    if (!followerUids.length) return { notified: 0 };
+    const posterName = await displayNameOf(db, identity, "Poster");
+    const title = "New task from " + posterName;
+    const message = '"' + String(claimed.title || "Task").slice(0, 120) +
+      '" — ' + money(claimed.reward) + " per worker. Open Tasks to submit your proof.";
+    const batch = db.batch();
+    followerUids.forEach((uid) => {
+      batch.set(db.collection("notifications").doc(), {
+        uid, title, message, read: false, createdAt: serverTimestamp(admin),
+      });
+    });
+    await batch.commit();
+    return { notified: followerUids.length };
+  } catch (err) {
+    console.error("notify followers failed (best-effort, ignored):", err.message);
+    return { notified: 0 };
+  }
+}
+
+// GET /api/task-prefs — my hidden tasks / blocked posters / followed posters.
+app.get("/api/task-prefs", async (req, res) => {
+  const ctx = requireAdmin(res, "Task preferences");
+  if (!ctx) return;
+  const { admin, db } = ctx;
+  const uid = await authenticate(req, res, admin);
+  if (!uid) return;
+  try {
+    const snap = await db.collection("user_task_prefs").doc(uid).get();
+    return res.json({ ok: true, prefs: prefsOut(snap.exists ? snap.data() : null) });
+  } catch (err) {
+    return sendApiError(res, err, "task prefs");
+  }
+});
+
+// POST /api/task-prefs/toggle  Body: { kind: "hide"|"block"|"follow", taskId, on }
+// The poster identity is resolved server-side from the task doc; the
+// client never sends a uid. Cannot block/follow yourself.
+app.post("/api/task-prefs/toggle", async (req, res) => {
+  const ctx = requireAdmin(res, "Task preferences");
+  if (!ctx) return;
+  const { admin, db } = ctx;
+  const uid = await authenticate(req, res, admin);
+  if (!uid) return;
+  const kind = String((req.body || {}).kind || "");
+  const taskId = cleanText((req.body || {}).taskId, 200);
+  const on = (req.body || {}).on === true;
+  if (!["hide", "block", "follow"].includes(kind) || !taskId) {
+    return res.status(400).json({ ok: false, error: "Expected { kind, taskId, on }." });
+  }
+  try {
+    const taskSnap = await db.collection("tasks").doc(taskId).get();
+    if (!taskSnap.exists) throw new ApiError(404, "Task not found.");
+    const identity = posterIdentityOf(taskSnap.data());
+    if (kind !== "hide") {
+      if (!identity) throw new ApiError(400, "This task has no poster to " + kind + ".");
+      if (identity === uid) {
+        throw new ApiError(400, kind === "block"
+          ? "You cannot block yourself." : "You cannot follow yourself.");
+      }
+    }
+    const field = kind === "hide" ? "hiddenTaskIds"
+      : kind === "block" ? "blockedPosterUids" : "followedPosterUids";
+    const value = kind === "hide" ? taskId : identity;
+    const ref = db.collection("user_task_prefs").doc(uid);
+    const prefs = await db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      const current = prefsOut(snap.exists ? snap.data() : null);
+      const list = current[field].filter((v) => v !== value);
+      if (on) list.push(value);
+      current[field] = list.slice(-500);
+      tx.set(ref, { ...current, updatedAt: serverTimestamp(admin) }, { merge: true });
+      return current;
+    });
+    return res.json({ ok: true, prefs });
+  } catch (err) {
+    return sendApiError(res, err, "task prefs toggle");
+  }
+});
+
+// POST /api/job-report  Body: { taskId, reason } — report a job to admin.
+// One open report per reporter per task (repeat taps return the same one).
+app.post("/api/job-report", async (req, res) => {
+  const ctx = requireAdmin(res, "Job report");
+  if (!ctx) return;
+  const { admin, db } = ctx;
+  const uid = await authenticate(req, res, admin);
+  if (!uid) return;
+  const taskId = cleanText((req.body || {}).taskId, 200);
+  const reason = cleanText((req.body || {}).reason, 500);
+  if (!taskId) return res.status(400).json({ ok: false, error: "Missing taskId." });
+  if (!reason) return res.status(400).json({ ok: false, error: "Please write the reason for the report." });
+  try {
+    const taskSnap = await db.collection("tasks").doc(taskId).get();
+    if (!taskSnap.exists) throw new ApiError(404, "Task not found.");
+    const task = taskSnap.data() || {};
+    const existing = await db.collection("job_reports")
+      .where("reporterUid", "==", uid).where("taskId", "==", taskId).limit(20).get();
+    const open = existing.docs.find((d) => (d.data() || {}).status === "open");
+    if (open) return res.json({ ok: true, reportId: open.id, alreadyReported: true });
+    const identity = posterIdentityOf(task);
+    const [posterName, reporterName] = await Promise.all([
+      displayNameOf(db, identity, task.postedBy ? "Poster" : "Admin"),
+      displayNameOf(db, uid, "User"),
+    ]);
+    const ref = db.collection("job_reports").doc();
+    await ref.set({
+      taskId,
+      taskTitle: String(task.title || "Task").slice(0, 200),
+      posterUid: identity,
+      posterName,
+      reporterUid: uid,
+      reporterName,
+      reason,
+      status: "open",
+      createdAt: serverTimestamp(admin),
+    });
+    return res.json({ ok: true, reportId: ref.id, alreadyReported: false });
+  } catch (err) {
+    return sendApiError(res, err, "job report");
+  }
+});
+
+async function requireAdminOnly(db, uid) {
+  const snap = await db.collection("users").doc(uid).get();
+  const user = snap.exists ? snap.data() : null;
+  if (!user || user.isAdmin !== true) {
+    throw new ApiError(403, "Ye section sirf admin ke liye hai.", "admin-only");
+  }
+  return user;
+}
+
+// GET /api/admin/reports — job reports, admin only (employee: 403).
+app.get("/api/admin/reports", async (req, res) => {
+  const ctx = requireAdmin(res, "Reports");
+  if (!ctx) return;
+  const { admin, db } = ctx;
+  const uid = await authenticate(req, res, admin);
+  if (!uid) return;
+  try {
+    await requireAdminOnly(db, uid);
+    const snap = await db.collection("job_reports").limit(500).get();
+    const reports = snap.docs.map((doc) => {
+      const d = doc.data() || {};
+      return {
+        id: doc.id,
+        taskId: d.taskId || "",
+        taskTitle: d.taskTitle || "Task",
+        posterName: d.posterName || "",
+        reporterName: d.reporterName || "",
+        reason: d.reason || "",
+        status: d.status === "resolved" ? "resolved" : "open",
+        createdAt: tsMillis(d.createdAt) || null,
+      };
+    }).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    return res.json({ ok: true, reports });
+  } catch (err) {
+    return sendApiError(res, err, "admin reports");
+  }
+});
+
+// POST /api/admin/reports/resolve  Body: { id, action: "resolve"|"delete" }
+app.post("/api/admin/reports/resolve", async (req, res) => {
+  const ctx = requireAdmin(res, "Reports");
+  if (!ctx) return;
+  const { admin, db } = ctx;
+  const uid = await authenticate(req, res, admin);
+  if (!uid) return;
+  const id = cleanText((req.body || {}).id, 200);
+  const action = String((req.body || {}).action || "");
+  if (!id || !["resolve", "delete"].includes(action)) {
+    return res.status(400).json({ ok: false, error: "Expected { id, action }." });
+  }
+  try {
+    await requireAdminOnly(db, uid);
+    const ref = db.collection("job_reports").doc(id);
+    const snap = await ref.get();
+    if (!snap.exists) throw new ApiError(404, "Report nahi mili.");
+    if (action === "delete") await ref.delete();
+    else await ref.update({ status: "resolved", resolvedAt: serverTimestamp(admin) });
+    return res.json({ ok: true });
+  } catch (err) {
+    return sendApiError(res, err, "admin report resolve");
+  }
+});
+
+// POST /api/task-posted  Body: { taskId } — poster/admin just posted a
+// task from the browser; notify the poster's followers (once-only).
+// Caller must be the task's poster identity; old tasks are ignored.
+app.post("/api/task-posted", async (req, res) => {
+  const ctx = requireAdmin(res, "Task posted");
+  if (!ctx) return;
+  const { admin, db } = ctx;
+  const uid = await authenticate(req, res, admin);
+  if (!uid) return;
+  const taskId = cleanText((req.body || {}).taskId, 200);
+  if (!taskId) return res.status(400).json({ ok: false, error: "Missing taskId." });
+  try {
+    const snap = await db.collection("tasks").doc(taskId).get();
+    if (!snap.exists) throw new ApiError(404, "Task not found.");
+    const task = snap.data() || {};
+    const mine = [task.postedBy, task.postedByEmployeeUid, task.createdByAdmin]
+      .some((v) => isNonEmptyString(v) && v.trim() === uid);
+    if (!mine) throw new ApiError(403, "This task is not yours.");
+    const createdMs = tsMillis(task.createdAt);
+    if (createdMs && Date.now() - createdMs > 7 * 86400000) {
+      return res.json({ ok: true, notified: 0, skipped: "old-task" });
+    }
+    const result = await notifyFollowersOfTask(admin, db, taskId);
+    return res.json({ ok: true, ...result });
+  } catch (err) {
+    return sendApiError(res, err, "task posted");
   }
 });
 
