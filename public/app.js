@@ -18,9 +18,13 @@
 (function () {
   "use strict";
 
-  firebase.initializeApp(window.FIREBASE_CONFIG);
-  const auth = firebase.auth();
-  const db = firebase.firestore();
+  // Account switcher: every saved account gets its OWN named Firebase app
+  // instance, so each account keeps its own Auth session on this device
+  // (Firebase persists sessions per app name). Passwords are never stored.
+  // `app`/`auth`/`db` always point at the ACTIVE account's instance.
+  let app = firebase.initializeApp(window.FIREBASE_CONFIG);
+  let auth = app.auth();
+  let db = app.firestore();
   const TS = () => firebase.firestore.FieldValue.serverTimestamp();
 
   // ------------------------------------------------------------------ state
@@ -103,6 +107,8 @@
     allSubsFilter: "all",
     usersFilter: "all",
     usersSearch: "",
+    addingAccount: false, // Add account / re-login form over current session
+    reauthEmail: "",      // set when a saved session expired: password prompt
     loading: true,
     busy: false,
     error: "",
@@ -196,6 +202,283 @@
   applyTheme();
   const isDark = () => document.documentElement.dataset.theme === "dark";
 
+  // ------------------------------------------------------ account switcher
+  // Saved accounts live only on this device: slot + uid + name + email.
+  // The actual login session is kept by Firebase Auth itself (per named
+  // app instance), so switching needs no password while the session is
+  // valid. No password or token is ever written to localStorage by us.
+  const ACCOUNTS_KEY = "gev-accounts";
+  const ACTIVE_ACCOUNT_KEY = "gev-active-account";
+  const PENDING_GOOGLE_SLOT_KEY = "gev-pending-google-slot";
+  const instances = { main: { slot: "main", app, auth, db } };
+  let activeSlot = "main";
+  let sessionGen = 0;      // bumped on every switch/logout; stale loads bail
+  let authUnsub = null;
+  let pendingAdd = null;   // { slot, prevSlot, prevUser, reauth }
+  let suppressAuthUid = null;
+  const stillMe = (uid) => !!(S.user && S.user.uid === uid);
+
+  function loadSavedAccounts() {
+    try {
+      const a = JSON.parse(localStorage.getItem(ACCOUNTS_KEY) || "[]");
+      return Array.isArray(a) ? a.filter((x) => x && x.slot && x.uid) : [];
+    } catch (e) { return []; }
+  }
+  let savedAccounts = loadSavedAccounts();
+  function saveAccounts() {
+    try {
+      localStorage.setItem(ACCOUNTS_KEY, JSON.stringify(savedAccounts));
+      localStorage.setItem(ACTIVE_ACCOUNT_KEY, activeSlot);
+    } catch (e) { /* private mode etc. — switcher just won't persist */ }
+  }
+  function instanceFor(slot) {
+    if (instances[slot]) return instances[slot];
+    let a;
+    try { a = firebase.app(slot); }
+    catch (e) { a = firebase.initializeApp(window.FIREBASE_CONFIG, slot); }
+    const inst = { slot, app: a, auth: a.auth(), db: a.firestore() };
+    instances[slot] = inst;
+    return inst;
+  }
+  function setActiveInstance(slot) {
+    const inst = instanceFor(slot);
+    activeSlot = slot;
+    app = inst.app; auth = inst.auth; db = inst.db;
+    return inst;
+  }
+  function registerAccount(slot, user, name) {
+    if (!user || !user.uid) return;
+    const email = user.email || "";
+    const nm = name || user.displayName || (email ? email.split("@")[0] : "Account");
+    const ex = savedAccounts.find((x) => x.uid === user.uid);
+    if (ex) { ex.slot = slot; ex.email = email; if (nm) ex.name = nm; }
+    else savedAccounts.push({ slot, uid: user.uid, email, name: nm });
+    saveAccounts();
+  }
+  // Clear every per-account in-memory field so balances, notifications and
+  // role data can never leak from one account into the next.
+  function resetAccountState() {
+    sessionGen++;
+    S.profile = null;
+    S.tasks = []; S.mySubmissions = []; S.deposits = []; S.withdraws = [];
+    S.upgrades = []; S.referrals = []; S.notifications = [];
+    S.posterProfiles = {}; S.templates = []; S.posterSubmissions = [];
+    S.store = { loaded: false, error: "", products: [], shops: [], orders: [], claims: [] };
+    S.adminStore = { loaded: false, error: "", products: [], shops: [], orders: [], claims: [] };
+    S.referralList = { loaded: false, error: "", items: [] };
+    S.taskPrefs = { loaded: false, hiddenTaskIds: [], blockedPosterUids: [], followedPosterUids: [] };
+    S.adminReports = { loaded: false, error: "", items: [] };
+    S.myProfile = { loaded: false, loading: false, error: "", data: null };
+    S.adminTemplates = { loaded: false, error: "", list: [] };
+    S.staff = { submissions: [], deposits: [], withdraws: [], users: [] };
+    S.staffLoaded = false; S.staffToastShown = false;
+    S.gatewayPending = null; S.gatewayMessage = "";
+    S.autoDepDraft = { amount: "", phone: "" };
+    S.usdtDepDraft = { txid: "", amount: "", sender: "", mode: "sender" };
+    S.wdDraft = { method: "Easypaisa", account: "", amount: "" };
+    S.tab = "home"; S.page = null; S.sheet = null; S.draft = null;
+    S.menuOpen = false; S.error = ""; S.notice = "";
+    S.adminSection = "review"; S.employeeSection = "review";
+    fcmRegisteredUid = null;
+    clearAutoLogout();
+  }
+  function attachAuthListener() {
+    if (authUnsub) { authUnsub(); authUnsub = null; }
+    const myAuth = auth;
+    authUnsub = myAuth.onAuthStateChanged((user) => {
+      if (myAuth !== auth) return; // stale instance after a switch
+      handleAuthState(user);
+    });
+  }
+  async function handleAuthState(user) {
+    const gen = sessionGen;
+    if (user && suppressAuthUid === user.uid) {
+      suppressAuthUid = null;
+      S.user = user;
+      return; // finalizeAuth() is already loading this account
+    }
+    S.user = user;
+    if (user) {
+      registerAccount(activeSlot, user, "");
+      try {
+        const ref = pendingGoogleRef();
+        const profile = await ensureProfile(user, user.displayName || "", ref);
+        if (gen !== sessionGen || !stillMe(user.uid)) return;
+        if (profile) registerAccount(activeSlot, user, profile.name);
+        if (profile && profile.__created && ref) await recordReferral(ref);
+        await loadAll();
+      } catch (err) {
+        console.warn(err);
+      }
+    } else {
+      S.profile = null;
+      S.tab = "home";
+      S.page = null;
+      S.draft = null;
+      clearAutoLogout();
+      fcmRegisteredUid = null;
+      S.gatewayPending = null;
+      S.gatewayMessage = "";
+      if (refFromUrl()) S.authMode = "signup";
+    }
+    if (gen !== sessionGen) return;
+    S.loading = false;
+    render();
+  }
+  function waitForAuthUser(inst) {
+    return new Promise((resolve) => {
+      let done = false;
+      const un = inst.auth.onAuthStateChanged((u) => {
+        if (done) return;
+        done = true; un(); resolve(u);
+      });
+      setTimeout(() => {
+        if (done) return;
+        done = true; un(); resolve(inst.auth.currentUser || null);
+      }, 6000);
+    });
+  }
+  async function validSessionUser(slot, uid) {
+    const user = await waitForAuthUser(instanceFor(slot));
+    if (!user || user.uid !== uid) return null;
+    try { await user.getIdToken(); } catch (e) { return null; }
+    return user;
+  }
+  function activateSlot(slot, user) {
+    resetAccountState();
+    setActiveInstance(slot);
+    S.user = user;
+    S.addingAccount = false;
+    S.reauthEmail = "";
+    pendingAdd = null;
+    S.loading = true;
+    saveAccounts();
+    attachAuthListener();
+    render();
+  }
+  function startAddAccount() {
+    pendingAdd = {
+      slot: "acct-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
+      prevSlot: activeSlot, prevUser: S.user, reauth: false,
+    };
+    S.addingAccount = true;
+    S.reauthEmail = "";
+    S.authMode = "login";
+    S.lastEmail = "";
+    S.error = ""; S.notice = ""; S.menuOpen = false;
+    render();
+  }
+  function startReauth(saved) {
+    pendingAdd = { slot: saved.slot, prevSlot: activeSlot, prevUser: S.user, reauth: true };
+    S.addingAccount = true;
+    S.reauthEmail = saved.email || "";
+    S.authMode = "login";
+    S.lastEmail = saved.email || "";
+    S.error = ""; S.notice = ""; S.menuOpen = false;
+    render();
+  }
+  function cancelAddAccount() {
+    const prev = pendingAdd;
+    pendingAdd = null;
+    S.addingAccount = false;
+    S.reauthEmail = "";
+    S.error = ""; S.notice = "";
+    if (prev && !prev.prevUser) {
+      // Came from the login page / after logout: back to plain login.
+      S.user = null;
+      setActiveInstance("main");
+      saveAccounts();
+      attachAuthListener();
+    }
+    render();
+  }
+  async function switchToAccount(slot) {
+    const saved = savedAccounts.find((x) => x.slot === slot);
+    if (!saved) return;
+    if (S.user && saved.uid === S.user.uid && slot === activeSlot) {
+      S.menuOpen = false; S.addingAccount = false;
+      return render();
+    }
+    S.menuOpen = false;
+    S.busy = true; render();
+    const user = await validSessionUser(slot, saved.uid);
+    S.busy = false;
+    if (user) {
+      activateSlot(slot, user);
+      toast("Switched to " + (saved.name || saved.email));
+    } else {
+      // Session expired/revoked: ask for this account's password only.
+      startReauth(saved);
+      S.notice = "Session expired — enter the password for " + saved.email + " to switch.";
+      render();
+    }
+  }
+  // Point the globals at the pending account's instance for a sign-in
+  // attempt (profile creation must run under that account's auth).
+  function beginAuthAttempt() {
+    if (!S.addingAccount || !pendingAdd) return;
+    if (authUnsub) { authUnsub(); authUnsub = null; }
+    const inst = instanceFor(pendingAdd.slot);
+    app = inst.app; auth = inst.auth; db = inst.db;
+  }
+  function failAuthAttempt() {
+    if (!S.addingAccount || !pendingAdd) return;
+    setActiveInstance(pendingAdd.prevSlot);
+    attachAuthListener();
+  }
+  async function finalizeAuth(user, name, ref) {
+    const slot = S.addingAccount && pendingAdd ? pendingAdd.slot : activeSlot;
+    try { sessionStorage.removeItem(PENDING_GOOGLE_SLOT_KEY); } catch (e) { /* ignore */ }
+    resetAccountState();
+    setActiveInstance(slot);
+    S.user = user;
+    S.addingAccount = false;
+    S.reauthEmail = "";
+    pendingAdd = null;
+    S.loading = true;
+    registerAccount(slot, user, name);
+    const profile = await ensureProfile(user, name, ref);
+    if (profile) registerAccount(slot, user, profile.name);
+    if (profile && profile.__created && ref) await recordReferral(ref);
+    saveAccounts();
+    suppressAuthUid = user.uid;
+    attachAuthListener();
+    await loadAll();
+    S.loading = false;
+  }
+  async function handleLogout() {
+    S.menuOpen = false; S.page = null; S.draft = null;
+    clearAutoLogout();
+    const uid = S.user && S.user.uid;
+    if (authUnsub) { authUnsub(); authUnsub = null; }
+    try { await auth.signOut(); } catch (err) { console.warn(err); }
+    // Only the current account is logged out and removed from the switcher.
+    savedAccounts = savedAccounts.filter((x) => x.uid !== uid);
+    resetAccountState();
+    S.user = null;
+    const next = savedAccounts[0];
+    if (next) {
+      const user = await validSessionUser(next.slot, next.uid);
+      if (user) {
+        activateSlot(next.slot, user);
+        toast("Logged out — switched to " + (next.name || next.email));
+        return;
+      }
+      setActiveInstance(next.slot);
+      saveAccounts();
+      S.loading = false;
+      startReauth(next);
+      S.notice = "Logged out. Enter the password for " + next.email + " to continue.";
+      render();
+      return;
+    }
+    setActiveInstance("main");
+    saveAccounts();
+    S.loading = false;
+    attachAuthListener();
+    render();
+  }
+
   // ------------------------------------------------------------- task utils
   const CATEGORIES = [
     ["sign-up", "Sign Up"], ["app-install", "App Install"], ["cashback", "Cashback"],
@@ -282,6 +565,8 @@
 
   async function loadAll() {
     const uid = S.user.uid;
+    const gen = sessionGen;
+    const stale = () => gen !== sessionGen || !stillMe(uid);
     const [, profile, settingsSnap, tasks, subs, deposits, withdraws, upgrades, referrals, notifMine, notifAll] =
       await Promise.all([
         loadServerConfig(),
@@ -296,6 +581,7 @@
         safeGet(db.collection("notifications").where("uid", "==", uid).get(), null),
         safeGet(db.collection("notifications").where("uid", "==", "").get(), null),
       ]);
+    if (stale()) return;
     if (profile) S.profile = profile;
     if (settingsSnap && settingsSnap.exists) {
       const s = settingsSnap.data();
@@ -326,7 +612,9 @@
     // Phase 2 data: own templates, poster-review submissions, staff queues.
     S.templates = docsOf(await safeGet(
       db.collection("job_templates").where("ownerUid", "==", uid).get(), null)).sort(byNewest);
+    if (stale()) return;
     await loadPosterSubmissions();
+    if (stale()) return;
     if (S.profile && (S.profile.isAdmin || S.profile.isEmployee)) {
       await loadStaffData();
       if (!S.profile.isAdmin) await loadAdminTemplates();
@@ -334,8 +622,11 @@
       S.staff = { submissions: [], deposits: [], withdraws: [], users: [] };
       S.staffLoaded = false;
     }
+    if (stale()) return;
     await loadStore();
+    if (stale()) return;
     await loadTaskPrefs();
+    if (stale()) return;
     // Phase 3: settings (re)loaded — re-arm auto-logout, register FCM token.
     armAutoLogout();
     initFcm();
@@ -383,7 +674,7 @@
       }
       // Existing profile: never overwrite balance/upgrade/admin/employee/referral.
       clearGoogleRef();
-      S.profile = profile;
+      if (stillMe(user.uid)) S.profile = profile;
       return profile;
     })();
     ensureProfileInFlight = { uid: user.uid, promise };
@@ -430,25 +721,25 @@
     S.busy = true; render();
     try {
       if (S.authMode === "forgot") {
-        await auth.sendPasswordResetEmail(email);
+        const targetAuth = S.addingAccount && pendingAdd
+          ? instanceFor(pendingAdd.slot).auth : auth;
+        await targetAuth.sendPasswordResetEmail(email);
         S.notice = "Password reset email sent — check your inbox.";
         S.authMode = "login";
       } else if (S.authMode === "signup") {
         const name = (document.getElementById("auth-name") || {}).value?.trim() || "";
         const ref = (document.getElementById("auth-ref") || {}).value?.trim() || "";
+        beginAuthAttempt();
         const cred = await auth.createUserWithEmailAndPassword(email, password);
-        S.user = cred.user;
-        await ensureProfile(cred.user, name, ref);
-        if (ref) await recordReferral(ref);
-        await loadAll();
+        await finalizeAuth(cred.user, name, ref);
         toast("Account created — welcome!");
       } else {
+        beginAuthAttempt();
         const cred = await auth.signInWithEmailAndPassword(email, password);
-        S.user = cred.user;
-        await ensureProfile(cred.user, "", "");
-        await loadAll();
+        await finalizeAuth(cred.user, "", "");
       }
     } catch (err) {
+      failAuthAttempt();
       S.error = friendlyAuthError(err);
     } finally {
       S.busy = false;
@@ -468,11 +759,9 @@
     provider.setCustomParameters({ prompt: "select_account" });
     S.busy = true; render();
     try {
+      beginAuthAttempt();
       const cred = await auth.signInWithPopup(provider);
-      S.user = cred.user;
-      const profile = await ensureProfile(cred.user, cred.user.displayName || "", ref);
-      if (profile && profile.__created && ref) await recordReferral(ref);
-      await loadAll();
+      await finalizeAuth(cred.user, cred.user.displayName || "", ref);
       toast("Welcome to Go Earn Vehari!");
     } catch (err) {
       const code = (err && err.code) || "";
@@ -481,12 +770,20 @@
           code.includes("cancelled-popup-request") ||
           code.includes("operation-not-supported-in-this-environment")) {
         try {
+          // Remember WHICH account slot started the redirect so the
+          // result is picked up on that same instance after returning.
+          try {
+            sessionStorage.setItem(PENDING_GOOGLE_SLOT_KEY,
+              S.addingAccount && pendingAdd ? pendingAdd.slot : activeSlot);
+          } catch (e) { /* ignore */ }
           await auth.signInWithRedirect(provider);
           return; // page navigates away; result handled on return
         } catch (redirectErr) {
+          failAuthAttempt();
           S.error = friendlyAuthError(redirectErr);
         }
       } else {
+        failAuthAttempt();
         S.error = friendlyAuthError(err);
       }
     } finally {
@@ -870,8 +1167,10 @@
   }
   async function loadTaskPrefs() {
     if (!S.user) return;
+    const uid = S.user.uid;
     try {
       const data = await apiGet("/api/task-prefs");
+      if (!stillMe(uid)) return;
       const prefs = data.prefs || {};
       S.taskPrefs = {
         loaded: true,
@@ -1161,10 +1460,12 @@
 
   async function loadStore() {
     if (!S.user) return;
+    const uid = S.user.uid;
     try {
       const [catalog, mine] = await Promise.all([
         apiGet("/api/store/catalog"), apiGet("/api/store/me"),
       ]);
+      if (!stillMe(uid)) return;
       S.store.products = catalog.products || [];
       S.store.shops = catalog.shops || [];
       S.store.orders = mine.orders || [];
@@ -1182,8 +1483,10 @@
 
   async function loadAdminStore() {
     if (!S.user || !(S.profile && S.profile.isAdmin)) return;
+    const uid = S.user.uid;
     try {
       const data = await apiGet("/api/store/admin");
+      if (!stillMe(uid)) return;
       S.adminStore.products = data.products || [];
       S.adminStore.shops = data.shops || [];
       S.adminStore.orders = data.orders || [];
@@ -2246,7 +2549,7 @@
       autoLogoutTimer = null;
       if (!S.user) return;
       S.sheet = null; S.page = null; S.draft = null; S.menuOpen = false;
-      try { await auth.signOut(); } catch (err) { console.warn(err); }
+      await handleLogout();
       toast("Auto logout — please log in again");
     }, mins * 60 * 1000);
   }
@@ -2367,12 +2670,14 @@
       queries.push(db.collection("task_submissions").where("taskId", "in", ownIds.slice(i, i + 10)).get());
     }
     const snaps = await Promise.all(queries.map((q) => safeGet(q, null)));
+    if (!stillMe(uid)) return;
     const byId = {};
     snaps.forEach((snap) => docsOf(snap).forEach((d) => { byId[d.id] = d; }));
     S.posterSubmissions = Object.values(byId).sort(byNewest);
   }
 
   async function loadStaffData() {
+    const uid = S.user && S.user.uid;
     // Employees review task submissions only — deposits/withdrawals are
     // admin-only, so don't even load those collections for employees.
     const moneyQueues = isAdminUser();
@@ -2382,6 +2687,7 @@
       moneyQueues ? safeGet(db.collection("withdraws").get(), null) : null,
       safeGet(db.collection("users").get(), null),
     ]);
+    if (!stillMe(uid)) return;
     S.staff = {
       submissions: docsOf(subs).sort(byNewest),
       deposits: docsOf(deps).sort(byNewest),
@@ -3333,8 +3639,10 @@
   // ------------------------------------- employee: admin templates (read-only)
   async function loadAdminTemplates() {
     if (!S.user) return;
+    const uid = S.user.uid;
     try {
       const data = await apiGet("/api/employee/admin-templates");
+      if (!stillMe(uid)) return;
       S.adminTemplates.list = data.templates || [];
       S.adminTemplates.error = "";
     } catch (err) {
@@ -3347,8 +3655,10 @@
   }
   async function loadReferralList() {
     if (!S.user || !isStaffUser()) return;
+    const uid = S.user.uid;
     try {
       const data = await apiGet("/api/referral-list");
+      if (!stillMe(uid)) return;
       S.referralList.items = data.items || [];
       S.referralList.error = "";
     } catch (err) {
@@ -3798,20 +4108,37 @@
   }
 
   // ------------------------------------------------------------------- auth
+  function savedAccountsHtml() {
+    if (!savedAccounts.length) return "";
+    return '<div class="auth-divider"><span>Saved accounts</span></div>' +
+      savedAccounts.map((a) =>
+        '<button class="btn block saved-acct" type="button" data-action="switch-account" data-slot="' +
+        esc(a.slot) + '"><span class="acct-main"><span>' + esc(a.name || a.email) +
+        '</span><span class="acct-email">' + esc(a.email) + "</span></span>" +
+        (S.user && a.uid === S.user.uid ? '<span class="tick">✓</span>' : "") +
+        "</button>").join("");
+  }
+
   function authView() {
     const mode = S.authMode;
-    const title = mode === "signup" ? "Sign up" : mode === "forgot" ? "Forgot password" : "Login";
+    const title = S.addingAccount
+      ? (S.reauthEmail ? "Switch account" : "Add account")
+      : mode === "signup" ? "Sign up" : mode === "forgot" ? "Forgot password" : "Login";
     return '<div class="auth-wrap">' +
       '<div class="auth-logo"><div class="mark">🌱</div><h1>Go Earn Vehari</h1>' +
       '<p class="muted small">Do tasks, earn money</p></div>' +
       '<section class="card"><h2>' + title + "</h2>" +
+      (S.addingAccount && !S.reauthEmail
+        ? '<p class="muted small">Log in with another account — your current account stays logged in on this device.</p>'
+        : "") +
       (S.error ? '<div class="error">' + esc(S.error) + "</div>" : "") +
       (S.notice ? '<div class="notice">' + esc(S.notice) + "</div>" : "") +
       '<form id="auth-form">' +
       (mode === "signup"
         ? '<label class="field">Name<input type="text" id="auth-name" autocomplete="name" required /></label>'
         : "") +
-      '<label class="field">Email<input type="email" id="auth-email" autocomplete="email" required value="' + esc(S.lastEmail || "") + '" /></label>' +
+      '<label class="field">Email<input type="email" id="auth-email" autocomplete="email" required value="' + esc(S.lastEmail || "") + '"' +
+      (S.reauthEmail ? " readonly" : "") + " /></label>" +
       (mode !== "forgot"
         ? '<label class="field">Password<input type="password" id="auth-password" autocomplete="' +
           (mode === "signup" ? "new-password" : "current-password") + '" required /></label>'
@@ -3837,11 +4164,17 @@
             ? '<p class="muted small" style="text-align:center;margin:8px 0 0">Have a referral code? Enter it above before continuing with Google.</p>'
             : "")
         : "") +
-      '<div class="row spread" style="margin-top:14px">' +
-        (mode !== "login" ? '<button class="link" data-action="auth-mode" data-mode="login">Login</button>' : "<span></span>") +
-        (mode !== "signup" ? '<button class="link" data-action="auth-mode" data-mode="signup">Sign up</button>' : "") +
-        (mode !== "forgot" ? '<button class="link" data-action="auth-mode" data-mode="forgot">Forgot password</button>' : "") +
-      "</div></section></div>";
+      (S.reauthEmail
+        ? ""
+        : '<div class="row spread" style="margin-top:14px">' +
+          (mode !== "login" ? '<button class="link" data-action="auth-mode" data-mode="login">Login</button>' : "<span></span>") +
+          (mode !== "signup" ? '<button class="link" data-action="auth-mode" data-mode="signup">Sign up</button>' : "") +
+          (mode !== "forgot" ? '<button class="link" data-action="auth-mode" data-mode="forgot">Forgot password</button>' : "") +
+          "</div>") +
+      (S.addingAccount
+        ? '<button class="btn block" type="button" data-action="cancel-add-account" style="margin-top:12px">Cancel</button>'
+        : savedAccountsHtml()) +
+      "</section></div>";
   }
 
   // ------------------------------------------------------------------ shell
@@ -3866,6 +4199,15 @@
           (p.upgradeStatus ? '<span class="tick">✓</span>' : "") + "</button>" +
         '<button data-action="refresh">↻ Refresh</button>' +
         '<button data-action="toggle-theme">' + (isDark() ? "☀ Light mode" : "🌙 Dark mode") + "</button>" +
+        '<div class="sep"></div>' +
+        '<div class="menu-label">Switch account</div>' +
+        savedAccounts.map((a) =>
+          '<button data-action="switch-account" data-slot="' + esc(a.slot) + '">' +
+          '<span class="acct-main"><span>' + esc(a.name || a.email) + "</span>" +
+          '<span class="acct-email">' + esc(a.email) + "</span></span>" +
+          (S.user && a.uid === S.user.uid ? '<span class="tick">✓</span>' : "") +
+          "</button>").join("") +
+        '<button data-action="add-account">＋ Add account</button>' +
         '<div class="sep"></div>' +
         '<button data-action="logout">Log out</button></div>'
       : "";
@@ -3909,7 +4251,7 @@
       $app.innerHTML = '<div class="boot">Loading Go Earn Vehari…</div>';
       return;
     }
-    if (!S.user) {
+    if (!S.user || S.addingAccount) {
       $app.innerHTML = authView();
       return;
     }
@@ -3947,12 +4289,10 @@
       localStorage.setItem("gev-theme", next);
       applyTheme(); S.menuOpen = false; return render();
     }
-    if (action === "logout") {
-      S.menuOpen = false; S.page = null; S.draft = null;
-      clearAutoLogout();
-      await auth.signOut();
-      return;
-    }
+    if (action === "logout") return handleLogout();
+    if (action === "add-account") return startAddAccount();
+    if (action === "switch-account") return switchToAccount(el.dataset.slot);
+    if (action === "cancel-add-account") return cancelAddAccount();
     if (action === "refresh") {
       S.menuOpen = false; render();
       await loadAll(); render(); toast("Refreshed.");
@@ -4485,48 +4825,40 @@
   });
 
   // ------------------------------------------------------------------- boot
-  auth.onAuthStateChanged(async (user) => {
-    S.user = user;
-    if (user) {
+  // Restore the last active account slot (its Firebase session persists
+  // on this device), then pick up any Google redirect result on the exact
+  // slot that started it — that may be an Add account slot, not the
+  // previously active one.
+  (async function bootAuth() {
+    let savedActive = "main";
+    try { savedActive = localStorage.getItem(ACTIVE_ACCOUNT_KEY) || "main"; } catch (e) { /* ignore */ }
+    if (savedActive !== "main" && savedAccounts.some((a) => a.slot === savedActive))
+      setActiveInstance(savedActive);
+    let pendingSlot = "";
+    try { pendingSlot = sessionStorage.getItem(PENDING_GOOGLE_SLOT_KEY) || ""; } catch (e) { /* ignore */ }
+    if (pendingSlot) {
       try {
-        const ref = pendingGoogleRef();
-        const profile = await ensureProfile(user, user.displayName || "", ref);
-        if (profile && profile.__created && ref) await recordReferral(ref);
-        await loadAll();
+        const inst = instanceFor(pendingSlot);
+        const result = await inst.auth.getRedirectResult();
+        if (result && result.user) {
+          if (pendingSlot !== activeSlot) {
+            pendingAdd = { slot: pendingSlot, prevSlot: activeSlot, prevUser: null, reauth: false };
+            S.addingAccount = true;
+          }
+          app = inst.app; auth = inst.auth; db = inst.db;
+          const ref = pendingGoogleRef();
+          await finalizeAuth(result.user, result.user.displayName || "", ref);
+          render();
+          return;
+        }
       } catch (err) {
-        console.warn(err);
+        S.error = friendlyAuthError(err);
       }
-    } else {
-      S.profile = null;
-      S.tab = "home";
-      S.page = null;
-      S.draft = null;
-      clearAutoLogout();
-      fcmRegisteredUid = null;
-      S.gatewayPending = null;
-      S.gatewayMessage = "";
-      if (refFromUrl()) S.authMode = "signup";
+      try { sessionStorage.removeItem(PENDING_GOOGLE_SLOT_KEY); } catch (e) { /* ignore */ }
+      setActiveInstance(activeSlot);
     }
-    S.loading = false;
-    render();
-  });
-
-  // Google redirect fallback result (popup blocked/closed on mobile).
-  auth.getRedirectResult().then(async (result) => {
-    if (result && result.user) {
-      S.user = result.user;
-      const ref = pendingGoogleRef();
-      const profile = await ensureProfile(result.user, result.user.displayName || "", ref);
-      if (profile && profile.__created && ref) await recordReferral(ref);
-      await loadAll();
-      S.loading = false;
-      render();
-    }
-  }).catch((err) => {
-    S.error = friendlyAuthError(err);
-    S.loading = false;
-    render();
-  });
+    attachAuthListener();
+  })();
 
   loadServerConfig(); // /api/config on load; loadAll refreshes it too
   render();

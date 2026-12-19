@@ -621,3 +621,25 @@ se deta hai (VPS par default 3000).
   hai; reviewer ko screenshot review queues/Proofs mein pehle ki
   tarah dikhta hai. Comment box nahi hai. Baaki image uploads
   (deposit, store claim, referral list) change nahi hue.
+
+## Add account / Switch account (2026-12-19)
+
+- 3-dot menu mein **Switch account** list (naam + email, current par
+  ✓) aur **＋ Add account** hai. Login page par bhi saved accounts
+  dikhte hain. Add account current account ko logout kiye baghair
+  doosre account ka login form (email/password + Google) kholta hai.
+- Har saved account ka apna named Firebase app instance hai, is liye
+  har account ka Auth session device par alag mehfooz rehta hai aur
+  switch par password dobara nahi mangta jab tak session valid hai.
+  Password kabhi localStorage/code/logs mein save nahi hota; device
+  par sirf slot + uid + naam + email rehta hai (`gev-accounts`).
+- Session expire/revoke ho jaye to sirf usi account ka password
+  manga jata hai (email pehle se bhara, readonly).
+- **Log out** sirf current account ko logout karke switcher se
+  hatata hai; doosra saved account ho to us par switch ho jata hai,
+  warna login page. Auto-logout bhi yehi karta hai.
+- Switch par saari per-account in-memory state clear hoti hai
+  (balance/notifications/role data mix nahi hota) aur purani
+  in-flight loads generation check se bail kar jati hain. Admin tab
+  sirf admin ko, employee sections sirf employee ko. Money logic
+  change nahi.
