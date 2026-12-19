@@ -652,3 +652,14 @@ se deta hai (VPS par default 3000).
   in-flight loads generation check se bail kar jati hain. Admin tab
   sirf admin ko, employee sections sirf employee ko. Money logic
   change nahi.
+
+## Fix: Add account Sign up tap (2026-12-19)
+
+- Auth form ka apna `authBusy` state hai — app ke kisi aur stuck
+  `busy` kaam se Sign up/Login button disabled nahi rehta. Add
+  account khulne, mode badalne aur cancel par busy reset hota hai.
+- Submit par saaray fields (name/email/password/referral) render se
+  pehle parhay jatay hain; pehle render form wipe kar deta tha aur
+  name/referral khali chala jata tha. Khali field ya 6 se chhota
+  password clear English error deta hai, button "Please wait…"
+  dikhata hai.

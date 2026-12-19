@@ -61,6 +61,8 @@
     notifications: [],
     tab: "home",         // home | tasks | wallet | team | admin
     authMode: "login",   // login | signup | forgot
+    authBusy: false,     // auth form only — never blocked by other busy work
+    lastName: "",
     menuOpen: false,
     sheet: null,         // { type: 'proof'|'deposit'|'withdraw'|'upgrade-first', taskId? }
     posterProfiles: {},  // taskId -> { loading, data, error } (poster info box)
@@ -341,7 +343,12 @@
   async function validSessionUser(slot, uid) {
     const user = await waitForAuthUser(instanceFor(slot));
     if (!user || user.uid !== uid) return null;
-    try { await user.getIdToken(); } catch (e) { return null; }
+    try {
+      await Promise.race([
+        user.getIdToken(),
+        new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), 8000)),
+      ]);
+    } catch (e) { return null; }
     return user;
   }
   function activateSlot(slot, user) {
@@ -364,7 +371,8 @@
     S.addingAccount = true;
     S.reauthEmail = "";
     S.authMode = "login";
-    S.lastEmail = "";
+    S.authBusy = false; S.busy = false;
+    S.lastEmail = ""; S.lastName = "";
     S.error = ""; S.notice = ""; S.menuOpen = false;
     render();
   }
@@ -372,6 +380,7 @@
     pendingAdd = { slot: saved.slot, prevSlot: activeSlot, prevUser: S.user, reauth: true };
     S.addingAccount = true;
     S.reauthEmail = saved.email || "";
+    S.authBusy = false; S.busy = false;
     S.authMode = "login";
     S.lastEmail = saved.email || "";
     S.error = ""; S.notice = ""; S.menuOpen = false;
@@ -382,6 +391,7 @@
     pendingAdd = null;
     S.addingAccount = false;
     S.reauthEmail = "";
+    S.authBusy = false;
     S.error = ""; S.notice = "";
     if (prev && !prev.prevUser) {
       // Came from the login page / after logout: back to plain login.
@@ -401,8 +411,10 @@
     }
     S.menuOpen = false;
     S.busy = true; render();
-    const user = await validSessionUser(slot, saved.uid);
-    S.busy = false;
+    let user = null;
+    try { user = await validSessionUser(slot, saved.uid); }
+    catch (e) { user = null; }
+    finally { S.busy = false; }
     if (user) {
       activateSlot(slot, user);
       toast("Switched to " + (saved.name || saved.email));
@@ -713,12 +725,28 @@
 
   async function handleAuthSubmit(ev) {
     ev.preventDefault();
-    if (S.busy) return;
+    if (S.authBusy) return;
     S.error = ""; S.notice = "";
-    const email = (document.getElementById("auth-email") || {}).value?.trim() || "";
-    S.lastEmail = email;
+    // Read every field BEFORE any render() — rendering rebuilds the form
+    // and would wipe the typed name/password/referral code.
+    const email = ((document.getElementById("auth-email") || {}).value || "").trim();
     const password = (document.getElementById("auth-password") || {}).value || "";
-    S.busy = true; render();
+    const name = ((document.getElementById("auth-name") || {}).value || "").trim();
+    const ref = ((document.getElementById("auth-ref") || {}).value || "").trim();
+    S.lastEmail = email;
+    S.lastName = name;
+    if (!email) { S.error = "Enter your email."; return render(); }
+    if (S.authMode === "signup" && !name) {
+      S.error = "Enter your name."; return render();
+    }
+    if (S.authMode !== "forgot" && !password) {
+      S.error = "Enter your password."; return render();
+    }
+    if (S.authMode === "signup" && password.length < 6) {
+      S.error = "Keep your password at least 6 characters long.";
+      return render();
+    }
+    S.authBusy = true; render();
     try {
       if (S.authMode === "forgot") {
         const targetAuth = S.addingAccount && pendingAdd
@@ -727,8 +755,6 @@
         S.notice = "Password reset email sent — check your inbox.";
         S.authMode = "login";
       } else if (S.authMode === "signup") {
-        const name = (document.getElementById("auth-name") || {}).value?.trim() || "";
-        const ref = (document.getElementById("auth-ref") || {}).value?.trim() || "";
         beginAuthAttempt();
         const cred = await auth.createUserWithEmailAndPassword(email, password);
         await finalizeAuth(cred.user, name, ref);
@@ -742,13 +768,13 @@
       failAuthAttempt();
       S.error = friendlyAuthError(err);
     } finally {
-      S.busy = false;
+      S.authBusy = false;
       render();
     }
   }
 
   async function handleGoogleSignIn() {
-    if (S.busy) return;
+    if (S.authBusy) return;
     S.error = ""; S.notice = "";
     const ref = ((document.getElementById("auth-ref") || {}).value || "").trim() || refFromUrl();
     try {
@@ -757,7 +783,7 @@
     } catch (e) { /* ignore */ }
     const provider = new firebase.auth.GoogleAuthProvider();
     provider.setCustomParameters({ prompt: "select_account" });
-    S.busy = true; render();
+    S.authBusy = true; render();
     try {
       beginAuthAttempt();
       const cred = await auth.signInWithPopup(provider);
@@ -787,7 +813,7 @@
         S.error = friendlyAuthError(err);
       }
     } finally {
-      S.busy = false;
+      S.authBusy = false;
       render();
     }
   }
@@ -4180,7 +4206,7 @@
       (S.notice ? '<div class="notice">' + esc(S.notice) + "</div>" : "") +
       '<form id="auth-form">' +
       (mode === "signup"
-        ? '<label class="field">Name<input type="text" id="auth-name" autocomplete="name" required /></label>'
+        ? '<label class="field">Name<input type="text" id="auth-name" autocomplete="name" required value="' + esc(S.lastName || "") + '" /></label>'
         : "") +
       '<label class="field">Email<input type="email" id="auth-email" autocomplete="email" required value="' + esc(S.lastEmail || "") + '"' +
       (S.reauthEmail ? " readonly" : "") + " /></label>" +
@@ -4192,13 +4218,14 @@
         ? '<label class="field">Referral code (optional)<input type="text" id="auth-ref" value="' +
           esc(refFromUrl()) + '" /></label>'
         : "") +
-      '<button class="btn block" type="submit" ' + (S.busy ? "disabled" : "") + ">" +
-        (mode === "signup" ? "Sign up" : mode === "forgot" ? "Send reset email" : "Login") + "</button>" +
+      '<button class="btn block" type="submit" ' + (S.authBusy ? "disabled" : "") + ">" +
+        (S.authBusy ? "Please wait…" :
+          mode === "signup" ? "Sign up" : mode === "forgot" ? "Send reset email" : "Login") + "</button>" +
       "</form>" +
       (mode !== "forgot"
         ? '<div class="auth-divider"><span>or</span></div>' +
           '<button class="btn block google-btn" type="button" data-action="google-signin" ' +
-          (S.busy ? "disabled" : "") + ">" +
+          (S.authBusy ? "disabled" : "") + ">" +
           '<svg class="g-mark" viewBox="0 0 48 48" aria-hidden="true">' +
           '<path fill="#FFC107" d="M43.6 20.1H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 8 3l5.7-5.7C34.3 6.1 29.3 4 24 4 13 4 4 13 4 24s9 20 20 20 20-9 20-20c0-1.3-.1-2.6-.4-3.9z"/>' +
           '<path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 8 3l5.7-5.7C34.3 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/>' +
@@ -4327,7 +4354,7 @@
     if (action === "overlay" && ev.target === el) { S.sheet = null; return render(); }
     if (action === "toggle-menu") { S.menuOpen = !S.menuOpen; return render(); }
     if (action === "go") { S.tab = el.dataset.tab; S.page = null; S.menuOpen = false; return render(); }
-    if (action === "auth-mode") { S.authMode = el.dataset.mode; S.error = ""; S.notice = ""; return render(); }
+    if (action === "auth-mode") { S.authMode = el.dataset.mode; S.authBusy = false; S.error = ""; S.notice = ""; return render(); }
     if (action === "google-signin") return handleGoogleSignIn();
     if (action === "toggle-theme") {
       const next = isDark() ? "light" : "dark";
