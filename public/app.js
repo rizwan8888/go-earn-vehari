@@ -866,6 +866,8 @@
       }
     } finally {
       S.busy = false;
+      // Profile Upgrade status card must re-read after an upgrade attempt.
+      S.myProfile = { loaded: false, loading: false, error: "", data: null };
       render();
     }
   }
@@ -2841,6 +2843,49 @@
       (email ? '<div class="muted small">' + esc(email) + "</div>" : "") +
       '<div class="row wrap" style="margin-top:8px">' + badges + "</div>" +
       profileRow("Member Since", memberText) +
+      "</section>";
+    // Upgrade + Cashback status cards. Server data when loaded, local
+    // state (own upgrades/store records) as fallback while loading.
+    const up = (d && d.upgrade) || {};
+    const isUpgraded = d ? (up.upgraded != null ? up.upgraded : d.upgraded)
+      : p.upgradeStatus === true;
+    const localRecord = (S.upgrades || []).slice().sort(byNewest).pop() || null;
+    const upgradeDate = up.date || (localRecord ? tsValue(localRecord.createdAt) : 0);
+    const upgradeFeePaid = up.fee != null ? up.fee
+      : (localRecord ? Number(localRecord.amount) || 0 : 0);
+    html += '<section class="card"><h2>Upgrade Status</h2>' +
+      profileRow("Status", isUpgraded ? "★ Upgraded ✓" : "Not upgraded", true) +
+      (isUpgraded && upgradeDate
+        ? profileRow("Upgraded on", fmtDate(upgradeDate)) : "") +
+      (isUpgraded && upgradeFeePaid > 0
+        ? profileRow("Fee paid", profileMoney(upgradeFeePaid)) : "") +
+      (!isUpgraded
+        ? '<p class="muted small">Upgrade to unlock withdrawals. ' +
+          profileMoney(S.settings.upgradeFee) +
+          " will be deducted from your main balance.</p>" +
+          '<button class="btn block" data-action="upgrade"' +
+          (S.busy ? " disabled" : "") + ">Upgrade now — " +
+          money(S.settings.upgradeFee) + "</button>"
+        : "") +
+      "</section>";
+    const cbServer = (d && d.cashback) || null;
+    const cbLocal = cashbackTotals();
+    const cbCounts = { approved: 0, pending: 0 };
+    cashbackItems().forEach((x) => {
+      const st = String(x.status || "").toLowerCase();
+      if (st === "approved") cbCounts.approved++;
+      else if (st === "pending") cbCounts.pending++;
+    });
+    html += '<section class="card"><h2>Cashback Status</h2>' +
+      profileRow("Cashback Earned",
+        profileMoney(cbServer ? cbServer.earned : cbLocal.earned), true) +
+      profileRow("Cashback Pending",
+        profileMoney(cbServer ? cbServer.pending : cbLocal.pending)) +
+      profileRow("Approved orders/claims",
+        cbServer ? cbServer.approvedCount || 0 : cbCounts.approved) +
+      profileRow("Pending orders/claims",
+        cbServer ? cbServer.pendingCount || 0 : cbCounts.pending) +
+      '<button class="btn ghost block" data-action="open-store">Open Store</button>' +
       "</section>";
     if (S.myProfile.loading || !S.myProfile.loaded) {
       return html + '<section class="card"><p class="muted">Loading your performance…</p></section>';

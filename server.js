@@ -1844,6 +1844,42 @@ app.get("/api/my-profile", async (req, res) => {
       ? Math.round((buyer.satisfied / reviewed) * 10000) / 100 : null;
     buyer.level = profileLevel(buyer.tasksPaid);
 
+    // Upgrade status: own upgrade record (earliest approved one wins for
+    // the date/fee shown). Status itself stays the users-doc flag.
+    // Cashback status: own store orders + shop claims, same totals the
+    // Wallet Cashback Earnings card shows (approved = earned).
+    const [upgradesSnap, ordersSnap, claimsSnap] = await Promise.all([
+      db.collection("upgrades").where("uid", "==", uid).limit(50).get(),
+      db.collection("store_orders").where("uid", "==", uid).limit(1000).get(),
+      db.collection("cashback_claims").where("uid", "==", uid).limit(1000).get(),
+    ]);
+    let upgradeRecord = null;
+    upgradesSnap.docs.forEach((d) => {
+      const r = d.data() || {};
+      const at = tsMillis(r.createdAt) || 0;
+      if (!upgradeRecord || (at && at < upgradeRecord.at)) {
+        upgradeRecord = { at, amount: num(r.amount, 0) };
+      }
+    });
+    const upgrade = {
+      upgraded: user.upgradeStatus === true,
+      date: upgradeRecord && upgradeRecord.at ? upgradeRecord.at : null,
+      fee: upgradeRecord && upgradeRecord.amount > 0
+        ? round2(upgradeRecord.amount) : null,
+    };
+    const cashback = { earned: 0, pending: 0, approvedCount: 0, pendingCount: 0 };
+    [ordersSnap, claimsSnap].forEach((snap) => snap.docs.forEach((d) => {
+      const x = d.data() || {};
+      const status = String(x.status || "").toLowerCase();
+      if (status === "approved") {
+        cashback.earned = round2(cashback.earned + num(x.cashback, 0));
+        cashback.approvedCount++;
+      } else if (status === "pending") {
+        cashback.pending = round2(cashback.pending + num(x.cashback, 0));
+        cashback.pendingCount++;
+      }
+    }));
+
     return res.json({
       ok: true,
       profile: {
@@ -1853,6 +1889,8 @@ app.get("/api/my-profile", async (req, res) => {
         isAdmin: user.isAdmin === true,
         isEmployee: user.isEmployee === true,
         upgraded: user.upgradeStatus === true,
+        upgrade,
+        cashback,
         freelancer,
         buyer,
       },

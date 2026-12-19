@@ -569,6 +569,15 @@ se deta hai (VPS par default 3000).
   (ID-token verified, uid hamesha token se — query param se nahi,
   is liye koi doosre ka profile/email/balance nahi dekh sakta).
   Money/logic change nahi hui.
+- **Upgrade + Cashback status (2026-12-19):** Profile page par do
+  status cards bhi hain — **Upgrade Status** (★ Upgraded ✓ /
+  Not upgraded, upgrade date + fee paid agar record ho; na ho to
+  "Upgrade now" button wohi purana upgrade flow chalata hai) aur
+  **Cashback Status** (Cashback Earned/Pending $, approved/pending
+  orders+claims count, "Open Store" button). Data wohi
+  `GET /api/my-profile` endpoint deta hai (apna upgrade record +
+  apne store orders/claims). Home/Wallet par Upgrade card wapas
+  nahi aaya.
 
 ## Report / Hide / Block / Follow buttons (2026-12-17)
 
