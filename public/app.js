@@ -2993,6 +2993,18 @@
       toast((err && err.message) || "Claim could not be submitted. Please try again.");
     } finally { S.busy = false; render(); }
   }
+  // Reward is sent on the 2nd of every month (Pakistan time). Next date:
+  // this month's 2nd if today is before it, otherwise next month's 2nd.
+  function nextRewardDateText() {
+    const parts = new Intl.DateTimeFormat("en-GB", {
+      day: "numeric", month: "numeric", year: "numeric", timeZone: "Asia/Karachi",
+    }).formatToParts(new Date());
+    const get = (t) => Number(parts.find((p) => p.type === t).value);
+    let year = get("year"), month = get("month");
+    if (get("day") >= 2) { month += 1; if (month > 12) { month = 1; year += 1; } }
+    return new Date(Date.UTC(year, month - 1, 2)).toLocaleDateString("en-GB",
+      { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" });
+  }
   function internetRewardView() {
     const st = S.internetReward;
     if (!st.loaded && !st.loading) loadInternetReward();
@@ -3000,7 +3012,10 @@
       '<p class="muted">Complete 100 Admin tasks (Task 1/100 to Task 100/100) ' +
       "in one month and get a Zong 50 GB internet package. Only approved " +
       "(Satisfied) tasks count. The package is sent to your Zong number " +
-      "after you claim it here.</p>";
+      "after you claim it here.</p>" +
+      '<p class="muted"><strong>Reward date: 2nd of every month.</strong> ' +
+      "The Zong 50 GB package is sent on the 2nd of every month. " +
+      "Next reward date: <strong>" + nextRewardDateText() + "</strong>.</p>";
     if (st.loading || !st.loaded) {
       return html + '<p class="muted">Loading your progress…</p></section>';
     }
@@ -3024,7 +3039,10 @@
       html += '<p class="muted">You have claimed this month\'s reward for Zong number <strong>' +
         esc(d.claim.zongNumber || "") + "</strong>. Status: <strong>" +
         (d.claim.status === "done" ? "Done — package sent" : "Pending") +
-        "</strong>.</p>";
+        "</strong>." +
+        (d.claim.status === "done" ? "" :
+          " Your package will be sent on <strong>" + nextRewardDateText() +
+          "</strong> (2nd of the month).") + "</p>";
     } else if (progress >= 100) {
       html += '<p class="muted">You completed 100/100 tasks. Write your Zong ' +
         "number and claim your 50 GB package.</p>" +
@@ -3959,8 +3977,9 @@
   function adminInternetClaimsHtml() {
     const head = '<section class="card"><h2 style="margin-top:0">Internet Reward claims</h2>' +
       '<p class="muted small">Jis user ne is month 100 task complete karke Zong 50 GB claim kiya, ' +
-      "woh yahan dikhta hai. Package us ke Zong number par bhej kar Done mark kar do. " +
-      "Ye section sirf admin ke liye hai.</p></section>";
+      "woh yahan dikhta hai. <strong>Package har month ki 2 tareekh ko bhejna hai</strong> " +
+      "(agli date: " + nextRewardDateText() + "). Package us ke Zong number par bhej kar " +
+      "Done mark kar do. Ye section sirf admin ke liye hai.</p></section>";
     if (!S.adminInternetClaims.loaded) return head + '<div class="card empty">Claims load ho rahay hain…</div>';
     if (S.adminInternetClaims.error) return head + '<div class="card empty">' + esc(S.adminInternetClaims.error) + "</div>";
     if (!S.adminInternetClaims.items.length) {
