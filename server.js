@@ -2147,6 +2147,210 @@ app.post("/api/admin/reports/resolve", async (req, res) => {
   }
 });
 
+// ---------------------------------------------------------------------------
+// Internet Reward (Zong 50 GB for 100 Admin tasks in a month)
+//
+// Progress counts only the caller's approved (Satisfied) submissions on
+// tasks titled "Task N/100 ..." (N = 1..100), approved in the current
+// calendar month (Pakistan time, UTC+5, no DST). Each task number counts
+// once. At 100/100 the member can claim once per month with their Zong
+// number; claims live in the server-only internet_reward_claims
+// collection (one doc per uid+month, create-only in a transaction, so a
+// duplicate claim is refused). No balance moves here — the package is
+// sent by the admin outside the app; admin marks the claim Done.
+// ---------------------------------------------------------------------------
+
+const PKT_OFFSET_MS = 5 * 60 * 60 * 1000;
+function internetRewardMonth(nowMs) {
+  const pkt = new Date((nowMs || Date.now()) + PKT_OFFSET_MS);
+  const year = pkt.getUTCFullYear();
+  const month = pkt.getUTCMonth();
+  return {
+    monthKey: year + "-" + String(month + 1).padStart(2, "0"),
+    startMs: Date.UTC(year, month, 1) - PKT_OFFSET_MS,
+    endMs: Date.UTC(year, month + 1, 1) - PKT_OFFSET_MS,
+  };
+}
+function internetRewardTaskNumber(title) {
+  const m = /^Task (\d{1,3})\/100(?![0-9])/.exec(String(title || "").trim());
+  if (!m) return 0;
+  const n = Number(m[1]);
+  return n >= 1 && n <= 100 ? n : 0;
+}
+async function internetRewardProgress(db, uid, month) {
+  const subsSnap = await db.collection("task_submissions")
+    .where("uid", "==", uid).limit(5000).get();
+  const approved = [];
+  subsSnap.docs.forEach((d) => {
+    const s = d.data() || {};
+    if (String(s.status || "").toLowerCase() !== "approved") return;
+    const at = tsMillis(s.reviewedAt) || tsMillis(s.createdAt);
+    if (!at || at < month.startMs || at >= month.endMs) return;
+    approved.push(s);
+  });
+  // Titles: submission.taskTitle when present, else look the task up.
+  const needTitle = approved.filter((s) => !isNonEmptyString(s.taskTitle) && s.taskId);
+  const titleByTaskId = new Map();
+  for (let i = 0; i < needTitle.length; i += 30) {
+    const ids = Array.from(new Set(needTitle.slice(i, i + 30).map((s) => s.taskId)));
+    const snaps = await Promise.all(ids.map((id) => db.collection("tasks").doc(id).get()));
+    snaps.forEach((snap, j) => {
+      if (snap.exists) titleByTaskId.set(ids[j], String((snap.data() || {}).title || ""));
+    });
+  }
+  const done = new Set();
+  approved.forEach((s) => {
+    const title = isNonEmptyString(s.taskTitle) ? s.taskTitle : titleByTaskId.get(s.taskId);
+    const n = internetRewardTaskNumber(title);
+    if (n) done.add(n);
+  });
+  return Math.min(done.size, 100);
+}
+function internetRewardClaimOut(doc) {
+  const d = doc.data() || {};
+  return {
+    id: doc.id,
+    uid: d.uid || "",
+    name: d.name || "",
+    email: d.email || "",
+    zongNumber: d.zongNumber || "",
+    monthKey: d.monthKey || "",
+    progress: num(d.progress, 0),
+    status: d.status === "done" ? "done" : "pending",
+    createdAt: tsMillis(d.createdAt) || null,
+    doneAt: tsMillis(d.doneAt) || null,
+  };
+}
+function normalizeZongNumber(value) {
+  let digits = String(value || "").replace(/[^0-9]/g, "");
+  if (digits.startsWith("92") && digits.length === 12) digits = "0" + digits.slice(2);
+  return /^03\d{9}$/.test(digits) ? digits : "";
+}
+
+// GET /api/internet-reward — own progress this month + own claim, if any.
+app.get("/api/internet-reward", async (req, res) => {
+  const ctx = requireAdmin(res, "Internet Reward");
+  if (!ctx) return;
+  const { admin, db } = ctx;
+  const uid = await authenticate(req, res, admin);
+  if (!uid) return;
+  try {
+    const month = internetRewardMonth();
+    const progress = await internetRewardProgress(db, uid, month);
+    const claimSnap = await db.collection("internet_reward_claims")
+      .doc(uid + "_" + month.monthKey).get();
+    return res.json({
+      ok: true,
+      monthKey: month.monthKey,
+      monthStart: month.startMs,
+      monthEnd: month.endMs,
+      progress,
+      target: 100,
+      remaining: Math.max(0, 100 - progress),
+      claim: claimSnap.exists ? internetRewardClaimOut(claimSnap) : null,
+    });
+  } catch (err) {
+    return sendApiError(res, err, "internet reward");
+  }
+});
+
+// POST /api/internet-reward/claim  Body: { zongNumber }
+// Only at 100/100 this month; one claim per member per month.
+app.post("/api/internet-reward/claim", async (req, res) => {
+  const ctx = requireAdmin(res, "Internet Reward");
+  if (!ctx) return;
+  const { admin, db } = ctx;
+  const uid = await authenticate(req, res, admin);
+  if (!uid) return;
+  const zongNumber = normalizeZongNumber((req.body || {}).zongNumber);
+  if (!zongNumber) {
+    return res.status(400).json({
+      ok: false,
+      error: "Please write a valid mobile number, for example 03XX-XXXXXXX.",
+    });
+  }
+  try {
+    const month = internetRewardMonth();
+    const progress = await internetRewardProgress(db, uid, month);
+    if (progress < 100) {
+      throw new ApiError(403,
+        "Complete 100 tasks this month first — your progress is " + progress + "/100.",
+        "progress-incomplete");
+    }
+    const userSnap = await db.collection("users").doc(uid).get();
+    const user = userSnap.exists ? (userSnap.data() || {}) : {};
+    const ref = db.collection("internet_reward_claims").doc(uid + "_" + month.monthKey);
+    await db.runTransaction(async (tx) => {
+      const existing = await tx.get(ref);
+      if (existing.exists) {
+        throw new ApiError(409,
+          "You have already claimed this month's Internet Reward.",
+          "already-claimed");
+      }
+      tx.create(ref, {
+        uid,
+        name: cleanText(user.name, 80),
+        email: cleanText(user.email, 120),
+        zongNumber,
+        monthKey: month.monthKey,
+        progress,
+        status: "pending",
+        createdAt: serverTimestamp(admin),
+      });
+    });
+    const claimSnap = await ref.get();
+    return res.json({ ok: true, claim: internetRewardClaimOut(claimSnap) });
+  } catch (err) {
+    return sendApiError(res, err, "internet reward claim");
+  }
+});
+
+// GET /api/admin/internet-reward-claims — admin only (employee: 403).
+app.get("/api/admin/internet-reward-claims", async (req, res) => {
+  const ctx = requireAdmin(res, "Internet Reward claims");
+  if (!ctx) return;
+  const { admin, db } = ctx;
+  const uid = await authenticate(req, res, admin);
+  if (!uid) return;
+  try {
+    await requireAdminOnly(db, uid);
+    const snap = await db.collection("internet_reward_claims").limit(500).get();
+    const claims = snap.docs.map(internetRewardClaimOut)
+      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    return res.json({ ok: true, claims });
+  } catch (err) {
+    return sendApiError(res, err, "admin internet reward claims");
+  }
+});
+
+// POST /api/admin/internet-reward-claims/done  Body: { id } — admin only.
+app.post("/api/admin/internet-reward-claims/done", async (req, res) => {
+  const ctx = requireAdmin(res, "Internet Reward claims");
+  if (!ctx) return;
+  const { admin, db } = ctx;
+  const uid = await authenticate(req, res, admin);
+  if (!uid) return;
+  const id = cleanText((req.body || {}).id, 200);
+  if (!id) return res.status(400).json({ ok: false, error: "Expected { id }." });
+  try {
+    await requireAdminOnly(db, uid);
+    const ref = db.collection("internet_reward_claims").doc(id);
+    const snap = await ref.get();
+    if (!snap.exists) throw new ApiError(404, "Claim nahi mila.");
+    if ((snap.data() || {}).status !== "done") {
+      await ref.update({
+        status: "done",
+        doneAt: serverTimestamp(admin),
+        doneBy: uid,
+      });
+    }
+    const updated = await ref.get();
+    return res.json({ ok: true, claim: internetRewardClaimOut(updated) });
+  } catch (err) {
+    return sendApiError(res, err, "admin internet reward claim done");
+  }
+});
+
 // POST /api/task-posted  Body: { taskId } — poster/admin just posted a
 // task from the browser; notify the poster's followers (once-only).
 // Caller must be the task's poster identity; old tasks are ignored.

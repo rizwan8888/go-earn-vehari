@@ -98,6 +98,9 @@
     referralList: { loaded: false, error: "", items: [] },
     taskPrefs: { loaded: false, hiddenTaskIds: [], blockedPosterUids: [], followedPosterUids: [] },
     adminReports: { loaded: false, error: "", items: [] },
+    internetReward: { loaded: false, loading: false, error: "", data: null },
+    internetRewardNumber: "",
+    adminInternetClaims: { loaded: false, error: "", items: [] },
     myProfile: { loaded: false, loading: false, error: "", data: null },
     adminTemplates: { loaded: false, error: "", list: [] },
     staff: { submissions: [], deposits: [], withdraws: [], users: [] },
@@ -270,6 +273,9 @@
     S.referralList = { loaded: false, error: "", items: [] };
     S.taskPrefs = { loaded: false, hiddenTaskIds: [], blockedPosterUids: [], followedPosterUids: [] };
     S.adminReports = { loaded: false, error: "", items: [] };
+    S.internetReward = { loaded: false, loading: false, error: "", data: null };
+    S.internetRewardNumber = "";
+    S.adminInternetClaims = { loaded: false, error: "", items: [] };
     S.myProfile = { loaded: false, loading: false, error: "", data: null };
     S.adminTemplates = { loaded: false, error: "", list: [] };
     S.staff = { submissions: [], deposits: [], withdraws: [], users: [] };
@@ -2438,7 +2444,7 @@
     }
     const sections = [
       ["review", "Review queues"], ["post", "Post a Task"], ["jobs", "My Jobs"],
-      ["templates", "Templates"], ["proofs", "All submissions/Proofs"], ["referral-list", "Referral list"], ["reports", "Reports"],
+      ["templates", "Templates"], ["proofs", "All submissions/Proofs"], ["referral-list", "Referral list"], ["reports", "Reports"], ["internet-reward", "Internet Reward"],
       ["users", "Users"], ["store", "Store"], ["settings", "Settings"], ["announcement", "Announcement"],
     ];
     const chips = '<div class="chips section-chips">' + sections.map(([id, label]) =>
@@ -2454,6 +2460,7 @@
     else if (S.adminSection === "proofs") body = allSubmissionsHtml();
     else if (S.adminSection === "referral-list") body = referralListHtml();
     else if (S.adminSection === "reports") body = adminReportsHtml();
+    else if (S.adminSection === "internet-reward") body = adminInternetClaimsHtml();
     else if (S.adminSection === "users") body = usersHtml();
     else if (S.adminSection === "store") body = adminStoreHtml();
     else if (S.adminSection === "settings") body = settingsHtml();
@@ -2951,9 +2958,92 @@
       "for Freelancer Level, Tasks Paid for Buyer Level.</p>";
     return html;
   }
+  // Internet Reward page: Zong 50 GB for 100 approved "Task N/100"
+  // Admin tasks in the current month. Progress + claim come from
+  // /api/internet-reward (server counts; claim only at 100/100).
+  async function loadInternetReward() {
+    if (S.internetReward.loading) return;
+    S.internetReward.loading = true;
+    try {
+      const data = await apiGet("/api/internet-reward");
+      S.internetReward = { loaded: true, loading: false, error: "", data };
+    } catch (err) {
+      S.internetReward = {
+        loaded: true, loading: false, data: null,
+        error: err && err.status === 503
+          ? "Internet Reward is not available yet — it will work after the service account is set on the server."
+          : "Could not load your Internet Reward progress. Please refresh and try again.",
+      };
+    }
+    if (S.page && S.page.name === "internet-reward") render();
+  }
+  async function submitInternetRewardClaim() {
+    if (S.busy) return;
+    const input = document.getElementById("internet-reward-number");
+    const zongNumber = input ? input.value.trim() : S.internetRewardNumber.trim();
+    if (!zongNumber) { toast("Please write your Zong number first."); return; }
+    S.internetRewardNumber = zongNumber;
+    S.busy = true; render();
+    try {
+      await apiPost("/api/internet-reward/claim", { zongNumber });
+      toast("Claim submitted. Your Zong 50 GB package will be sent to " + zongNumber + ".");
+      S.internetReward.loaded = false;
+      await loadInternetReward();
+    } catch (err) {
+      toast((err && err.message) || "Claim could not be submitted. Please try again.");
+    } finally { S.busy = false; render(); }
+  }
+  function internetRewardView() {
+    const st = S.internetReward;
+    if (!st.loaded && !st.loading) loadInternetReward();
+    let html = '<section class="card"><h2>Zong 50 GB Internet Reward</h2>' +
+      '<p class="muted">Complete 100 Admin tasks (Task 1/100 to Task 100/100) ' +
+      "in one month and get a Zong 50 GB internet package. Only approved " +
+      "(Satisfied) tasks count. The package is sent to your Zong number " +
+      "after you claim it here.</p>";
+    if (st.loading || !st.loaded) {
+      return html + '<p class="muted">Loading your progress…</p></section>';
+    }
+    if (st.error || !st.data) {
+      return html + '<p class="muted">' + esc(st.error || "Could not load your progress.") + "</p>" +
+        '<button class="btn ghost" data-action="internet-reward-reload">Try again</button></section>';
+    }
+    const d = st.data;
+    const progress = Math.min(100, Math.max(0, Number(d.progress) || 0));
+    const remaining = Math.max(0, 100 - progress);
+    const monthDay = (ms) => new Date(ms).toLocaleDateString("en-GB",
+      { day: "numeric", month: "long", year: "numeric", timeZone: "Asia/Karachi" });
+    const monthText = d.monthStart && d.monthEnd
+      ? monthDay(d.monthStart) + " – " + monthDay(d.monthEnd - 86400000)
+      : "";
+    html += (monthText ? profileRow("This month", monthText) : "") +
+      profileRow("Your progress", progress + "/100 tasks", true) +
+      '<div class="progress-bar"><div class="progress-fill" style="width:' +
+      progress + '%"></div></div>';
+    if (d.claim) {
+      html += '<p class="muted">You have claimed this month\'s reward for Zong number <strong>' +
+        esc(d.claim.zongNumber || "") + "</strong>. Status: <strong>" +
+        (d.claim.status === "done" ? "Done — package sent" : "Pending") +
+        "</strong>.</p>";
+    } else if (progress >= 100) {
+      html += '<p class="muted">You completed 100/100 tasks. Write your Zong ' +
+        "number and claim your 50 GB package.</p>" +
+        '<label class="field">Your Zong number' +
+        '<input type="tel" id="internet-reward-number" inputmode="tel" ' +
+        'placeholder="03XX-XXXXXXX" value="' + esc(S.internetRewardNumber) + '" /></label>' +
+        '<button class="btn block" data-action="internet-reward-claim"' +
+        (S.busy ? " disabled" : "") + ">Claim Zong 50 GB</button>";
+    } else {
+      html += '<p class="muted">' + remaining + " more approved task" +
+        (remaining === 1 ? "" : "s") +
+        " to go. The Claim option will appear here when you reach 100/100.</p>";
+    }
+    return html + "</section>";
+  }
   function pageView() {
     const name = S.page && S.page.name;
     if (name === "profile") return pageHeadHtml("Profile") + profileView();
+    if (name === "internet-reward") return pageHeadHtml("Internet Reward") + internetRewardView();
     if (name === "post-form") return pageHeadHtml(formTitle()) + postFormHtml();
     if (name === "my-jobs") return pageHeadHtml(S.jobsKind === "admin" ? "My Jobs (Admin)" : "My Jobs") + jobsHtml(S.jobsKind);
     if (name === "templates") return pageHeadHtml("My Job Templates") + templatesHtml();
@@ -3850,6 +3940,57 @@
     finally { S.busy = false; render(); }
   }
 
+  // Admin-only Internet Reward claims (Zong 50 GB). Employee never sees
+  // this section; the server also refuses non-admin callers.
+  async function loadAdminInternetClaims() {
+    if (!S.user || !isAdminUser()) return;
+    try {
+      const data = await apiGet("/api/admin/internet-reward-claims");
+      S.adminInternetClaims.items = data.claims || [];
+      S.adminInternetClaims.error = "";
+    } catch (err) {
+      S.adminInternetClaims.items = [];
+      S.adminInternetClaims.error = err && err.status === 503
+        ? "Internet Reward claims abhi available nahi — server par service account set honay ke baad chalen ge."
+        : "Claims load nahi ho sakay — refresh karke dobara try karo.";
+    }
+    S.adminInternetClaims.loaded = true;
+  }
+  function adminInternetClaimsHtml() {
+    const head = '<section class="card"><h2 style="margin-top:0">Internet Reward claims</h2>' +
+      '<p class="muted small">Jis user ne is month 100 task complete karke Zong 50 GB claim kiya, ' +
+      "woh yahan dikhta hai. Package us ke Zong number par bhej kar Done mark kar do. " +
+      "Ye section sirf admin ke liye hai.</p></section>";
+    if (!S.adminInternetClaims.loaded) return head + '<div class="card empty">Claims load ho rahay hain…</div>';
+    if (S.adminInternetClaims.error) return head + '<div class="card empty">' + esc(S.adminInternetClaims.error) + "</div>";
+    if (!S.adminInternetClaims.items.length) {
+      return head + '<div class="card empty">Abhi koi Internet Reward claim nahi hai.</div>';
+    }
+    const cards = S.adminInternetClaims.items.map((c) =>
+      '<article class="card"><div class="row spread"><strong>' + esc(c.name || "User") + "</strong>" +
+      '<span class="pill ' + (c.status === "done" ? "approved" : "pending") + '">' +
+      (c.status === "done" ? "Done" : "Pending") + "</span></div>" +
+      '<div class="small muted">' + esc(c.email || "—") + " · " + esc(fmtDate(c.createdAt)) +
+      (c.monthKey ? " · Month: " + esc(c.monthKey) : "") + "</div>" +
+      '<p class="small" style="margin:8px 0 0">Zong number: <strong>' + esc(c.zongNumber || "—") + "</strong></p>" +
+      (c.status !== "done"
+        ? '<div class="job-actions"><button class="btn small-btn" data-action="internet-claim-done" data-id="' +
+          esc(c.id) + '"' + (S.busy ? " disabled" : "") + ">Package bhej diya — Done</button></div>"
+        : "") +
+      "</article>").join("");
+    return head + '<section class="list">' + cards + "</section>";
+  }
+  async function adminInternetClaimDone(id) {
+    if (S.busy) return;
+    S.busy = true; render();
+    try {
+      await apiPost("/api/admin/internet-reward-claims/done", { id });
+      toast("Claim Done mark ho gaya.");
+      await loadAdminInternetClaims();
+    } catch (err) { toast((err && err.message) || "Claim update nahi ho saka."); }
+    finally { S.busy = false; render(); }
+  }
+
   function employeeTemplatesHtml() {
     const head = '<section class="card"><h2 style="margin-top:0">Admin Templates</h2>' +
       '<p class="muted small">Ye Admin ke templates hain — sirf dekh sakte ho, edit nahi. ' +
@@ -4267,6 +4408,7 @@
           '<button data-action="go" data-tab="' + id + '">' + ico + " " + label + "</button>").join("") +
         '<div class="sep"></div>' +
         '<button data-action="open-profile">👤 Profile</button>' +
+        '<button data-action="open-internet-reward">📶 Internet Reward</button>' +
         '<button data-action="menu-upgrade">★ Upgrade' +
           (p.upgradeStatus ? '<span class="tick">✓</span>' : "") + "</button>" +
         '<button data-action="refresh">↻ Refresh</button>' +
@@ -4497,6 +4639,16 @@
       S.myProfile.loaded = false; render();
       await loadMyProfile(); return render();
     }
+    if (action === "open-internet-reward") {
+      S.page = { name: "internet-reward" }; S.menuOpen = false; render();
+      await loadInternetReward(); return render();
+    }
+    if (action === "internet-reward-reload") {
+      S.internetReward.loaded = false; render();
+      await loadInternetReward(); return render();
+    }
+    if (action === "internet-reward-claim") return submitInternetRewardClaim();
+    if (action === "internet-claim-done") return adminInternetClaimDone(el.dataset.id);
     if (action === "open-store") {
       S.page = { name: "store" }; S.menuOpen = false; render();
       await loadStore(); return render();
@@ -4546,6 +4698,9 @@
       }
       if (sec === "reports") {
         render(); await loadAdminReports(); return render();
+      }
+      if (sec === "internet-reward") {
+        render(); await loadAdminInternetClaims(); return render();
       }
       return render();
     }
